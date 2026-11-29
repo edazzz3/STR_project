@@ -7,10 +7,10 @@
 const DEG = Math.PI / 180;
 
 // Радиусы дуг углов (px): откос — самый большой, проектная скважина — средний,
-// фактическая — меньше. Шаг между радиусами увеличен, чтобы дуги и подписи
-// проектной и фактической скважин не накладывались друг на друга.
-const SLOPE_RADIUS = 84;
-const PROJ_WELL_RADIUS = 60;
+// фактическая — меньше. Зазор между проектной и фактической дугами ≥28 px:
+// подпись фактического угла по центру дуги не должна задевать проектную дугу.
+const SLOPE_RADIUS = 92;
+const PROJ_WELL_RADIUS = 66;
 const FACT_WELL_RADIUS = 38;
 
 /** Число из поля .str / таблицы промера. Пустые и «завал»/«не отбур» → null. */
@@ -502,7 +502,8 @@ export function createSectionModal({ state }) {
       if (sc.factWell) {
         const differs = sc.projWell && Math.abs(sc.factWell.angle - sc.projWell.angle) > 0.5;
         if (differs || !sc.projWell) {
-          drawWellAngle(g, X(0), Y(sc.z0), sc.factWell, C.actual, sc.projWell ? 52 : 34, C.bg);
+          // Зазор 26 px между проектным и фактическим радиусами — как в основном режиме.
+          drawWellAngle(g, X(0), Y(sc.z0), sc.factWell, C.actual, sc.projWell ? 60 : 34, C.bg);
         }
       }
       return;
@@ -642,6 +643,22 @@ export function createSectionModal({ state }) {
       g.strokeStyle = C.actual;
       g.lineWidth = 2.5;
       g.beginPath(); g.moveTo(collarX, collarY); g.lineTo(X(scene.factWell.s), Y(scene.factWell.z)); g.stroke();
+    }
+    // Короткая фактическая скважина не доходит до горизонта: продолжаем её ось
+    // тонким пунктиром до пересечения с zFloor, чтобы стрелка дуги угла
+    // упиралась в ось, а не в пустоту.
+    if (scene.factWell && scene.factWellVertex && scene.zFloor != null &&
+        scene.factWell.z > scene.zFloor) {
+      g.save();
+      g.strokeStyle = C.actual;
+      g.lineWidth = 1;
+      g.setLineDash([4, 4]);
+      g.beginPath();
+      g.moveTo(X(scene.factWell.s), Y(scene.factWell.z));
+      g.lineTo(X(scene.factWellVertex.s), Y(scene.zFloor));
+      g.stroke();
+      g.setLineDash([]);
+      g.restore();
     }
 
     // Устье: кружок + номер скважины + глубины (проект — красным, факт — синим).
