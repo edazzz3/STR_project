@@ -303,9 +303,43 @@
     <div class="modal-actions">
       <button id="surveyExport">Экспорт CSV</button>
       <button id="surveyExportStr">Экспорт .str</button>
+      <button id="surveySection">Разрез</button>
       <div class="modal-actions-right">
         <button id="surveyClose">Закрыть</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<div id="sectionModal" hidden>
+  <div class="modal-backdrop"></div>
+  <div class="modal-body modal-body-section">
+    <div class="modal-title section-title">
+      <span>Разрез по скважине</span>
+      <button id="sectionClose" class="section-close">Закрыть</button>
+    </div>
+    <div class="section-controls">
+      <div class="section-well-row">
+        <button id="sectionPrev" class="section-nav" title="Предыдущая скважина">←</button>
+        <label>Скважина:
+          <select id="sectionWell"></select>
+        </label>
+        <button id="sectionNext" class="section-nav" title="Следующая скважина">→</button>
+      </div>
+      <label>Факт. поверхность:
+        <select id="sectionFactDtm"></select>
+      </label>
+      <label>Проект. поверхность:
+        <select id="sectionProjDtm"></select>
+      </label>
+      <label>Ширина, ±м:
+        <input id="sectionHalfWidth" type="number" value="20" min="1" step="1" inputmode="decimal">
+      </label>
+      <button id="sectionFit">По размеру</button>
+      <button id="sectionExportPng">Экспорт PNG</button>
+    </div>
+    <div class="section-canvas-wrap">
+      <canvas id="sectionCanvas"></canvas>
     </div>
   </div>
 </div>

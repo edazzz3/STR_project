@@ -2,6 +2,7 @@
 // Сортировка по любому столбцу. Автозапятая. Enter → следующая строка.
 import { loadSurvey, saveSurvey, exportSurveyCsv } from '../surveyStore.js';
 import { downloadStrFile } from '../strWriter.js';
+import { createSectionModal } from './section.js';
 
 /** Автозапятая для глубины. 0 → завал, 1 → не отбур, 2..9 → X.0, 10..19 → XX.0, 20+ → делим. */
 function autoDepth(raw) {
@@ -111,6 +112,7 @@ export function createSurveyModal({ state }) {
   const thead = modal.querySelector('.survey-table thead');
   const btnExport = document.getElementById('surveyExport');
   const btnExportStr = document.getElementById('surveyExportStr');
+  const btnSection = document.getElementById('surveySection');
   const btnClose = document.getElementById('surveyClose');
   const btnInfo = document.getElementById('surveyInfoBtn');
   const btnInfoClose = document.getElementById('surveyInfoClose');
@@ -123,6 +125,9 @@ export function createSurveyModal({ state }) {
   let currentWells = [];      // источник (порядок из файла)
   let displayWells = [];      // отсортированная копия для рендера
   let data = {};
+
+  // Модал вертикального разреза по скважине (см. js/ui/section.js).
+  const sectionModal = createSectionModal({ state });
 
   // Сортировка
   let sortKey = null;   // 'num' | 'depth' | 'project' | 'angle' | null
@@ -229,6 +234,7 @@ export function createSurveyModal({ state }) {
         num: p.d[2] ?? '',
         projectDepth: (p.d[3] != null && p.d[3] !== '') ? String(p.d[3]) : '',
         key: wellKey(p, idx),
+        point: p,   // ссылка на точку .str — нужна для геометрии разреза
       });
     });
   }
@@ -410,6 +416,21 @@ export function createSurveyModal({ state }) {
     formatAllData(data);
     persist();
     downloadStrFile({ layer: currentLayer, data });
+  });
+
+  // ── Разрез по скважине ──
+  btnSection.addEventListener('click', () => {
+    if (!currentLayer || !currentStringId) return;
+    // Фиксируем введённые значения перед построением.
+    tbody.querySelectorAll('input').forEach(inp => formatCell(inp));
+    formatAllData(data);
+    persist();
+    sectionModal.open({
+      layer: currentLayer,
+      stringId: currentStringId,
+      wells: currentWells,
+      data,
+    });
   });
 
   // ── Справка ──
