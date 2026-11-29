@@ -8,6 +8,7 @@
   --border-strong: #cbd5e1;
   --accent-1: #2563eb;
   --accent-2: #6366f1;
+  --danger: #e11d48;
   --accent-grad: linear-gradient(135deg, var(--accent-1) 0%, var(--accent-2) 100%);
   --accent-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
 
@@ -32,6 +33,7 @@
   --text-dim: #94a3b8;
   --border: #334155;
   --border-strong: #475569;
+  --danger: #fb7185;
 
   --grad-top: linear-gradient(100deg,
     #0c4a6e 0%, #0369a1 18%, #0e7490 38%, #14b8a6 60%, #0f766e 80%, #134e4a 100%);
@@ -857,6 +859,65 @@ label.switch input:checked + .track::after {
 .section-controls button:hover {
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
+/* Активный режим простановки ручных размеров. */
+.section-controls button.active {
+  background: var(--accent-1);
+  border-color: var(--accent-1);
+  color: #fff;
+}
+.section-controls button.active:hover {
+  background: var(--accent-1);
+  filter: brightness(1.08);
+}
+/* Компактная группа инструментов размеров. */
+.section-dim-group {
+  display: inline-flex;
+  align-items: stretch;
+  align-self: flex-end;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-elev);
+}
+.section-dim-group .section-dim-btn {
+  min-height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-right: 1px solid var(--border-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.section-dim-group .section-dim-btn:last-child { border-right: none; }
+.section-dim-group .section-dim-btn:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+.section-dim-group .section-dim-btn.active {
+  background: var(--accent-1);
+  color: #fff;
+}
+.section-dim-group .section-dim-btn.active:hover {
+  background: var(--accent-1);
+  filter: brightness(1.08);
+}
+.section-dim-group .section-dim-delete {
+  color: var(--danger);
+}
+.section-dim-group .section-dim-delete.active {
+  background: var(--danger);
+  color: #fff;
+}
+.section-dim-group .section-dim-delete:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.section-dim-group .section-dim-delete:disabled:hover {
+  background: transparent;
+}
 .section-controls .section-nav {
   min-width: 34px;
   padding: 0 8px;
@@ -944,6 +1005,14 @@ button[hidden] { display: none !important; }
   #sidebar.expanded .sidebar-header { padding: 8px 12px; font-size: 12px; }
 
   .layer-row { padding: 6px 10px; font-size: 12px; }
+
+  /* Инструменты размеров на разрезе — компактнее и с крупной зоной тапа. */
+  .section-dim-group { flex-wrap: wrap; }
+  .section-dim-group .section-dim-btn {
+    min-height: 32px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
 }
 
 /* Очень узкие экраны — ещё компактнее */

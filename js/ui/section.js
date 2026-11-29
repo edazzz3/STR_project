@@ -13,6 +13,12 @@ const SLOPE_RADIUS = 92;
 const PROJ_WELL_RADIUS = 66;
 const FACT_WELL_RADIUS = 38;
 
+// Радиусы захвата: на тачскрине крупнее, чтобы попадать пальцем.
+const SNAP_RADIUS_MOUSE = 12;
+const SNAP_RADIUS_TOUCH = 22;
+const HIT_TOL_MOUSE = 12;
+const HIT_TOL_TOUCH = 22;
+
 /** Число из поля .str / таблицы промера. Пустые и «завал»/«не отбур» → null. */
 function num(v) {
   if (v == null || v === '') return null;
@@ -128,6 +134,59 @@ function collectSegments(layer, ox, oy, dx, dy, sMin, sMax) {
   return out;
 }
 
+// ── Векторная математика для ручных размеров ─────────────────────────────────
+
+/** Нормализация угла в (-PI, PI]. */
+function normAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a <= -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+/** Нормализация угла в [0, 2PI). */
+function norm2pi(a) {
+  a %= Math.PI * 2;
+  if (a < 0) a += Math.PI * 2;
+  return a;
+}
+
+/** Попадает ли угол a в дугу от a0 до a1 (с учётом направления). */
+function angleInArc(a, a0, a1, ccw) {
+  a = norm2pi(a); a0 = norm2pi(a0); a1 = norm2pi(a1);
+  const eps = 0.06;
+  if (!ccw) {
+    if (a0 <= a1) return a >= a0 - eps && a <= a1 + eps;
+    return a >= a0 - eps || a <= a1 + eps;
+  }
+  if (a1 <= a0) return a >= a1 - eps && a <= a0 + eps;
+  return a >= a1 - eps || a <= a0 + eps;
+}
+
+/** Пересечение двух прямых, заданных отрезками в мировых (s,z). */
+function lineIntersect(l1, l2) {
+  const x1 = l1.s1, y1 = l1.z1, x2 = l1.s2, y2 = l1.z2;
+  const x3 = l2.s1, y3 = l2.z1, x4 = l2.s2, y4 = l2.z2;
+  const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+  if (Math.abs(den) < 1e-9) return null;
+  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
+  return { s: x1 + (x2 - x1) * t, z: y1 + (y2 - y1) * t };
+}
+
+/** Параллельны ли два отрезка (по направлению). */
+function isParallel(l1, l2) {
+  const ax = l1.s2 - l1.s1, ay = l1.z2 - l1.z1;
+  const bx = l2.s2 - l2.s1, by = l2.z2 - l2.z1;
+  const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+  if (la < 1e-9 || lb < 1e-9) return true;
+  return Math.abs(ax * by - ay * bx) / (la * lb) < 0.02;
+}
+
+/** Выбор луча прямой, направленного в сторону целевого угла. */
+function rayToward(a, target) {
+  const d = Math.abs(normAngle(a - target));
+  return d <= Math.PI / 2 ? a : a + Math.PI;
+}
+
 // ── Модал ────────────────────────────────────────────────────────────────────
 
 export function createSectionModal({ state }) {
@@ -141,6 +200,10 @@ export function createSectionModal({ state }) {
   const btnPrev = document.getElementById('sectionPrev');
   const btnNext = document.getElementById('sectionNext');
   const btnFit = document.getElementById('sectionFit');
+  const btnLinear = document.getElementById('sectionDimLinear');
+  const btnParallel = document.getElementById('sectionDimParallel');
+  const btnAngle = document.getElementById('sectionDimAngle');
+  const btnDelete = document.getElementById('sectionDimDelete');
   const btnExport = document.getElementById('sectionExportPng');
   const btnClose = document.getElementById('sectionClose');
   const backdrop = modal.querySelector('.modal-backdrop');
@@ -152,6 +215,16 @@ export function createSectionModal({ state }) {
   let scene = null;
   let dpr = 1;
   let fitted = false;
+
+  // ── Правки размеров (в памяти по ID скважины, пока открыт модал) ──
+  const dimMemory = new Map();    // wellKey -> { vert, offset, radii, manual[], hidden:Set }
+  let hits = [];                  // экранная геометрия размеров для hit-test
+  let dimTool = null;             // 'linear' | 'parallel' | 'angle' | null
+  let pending = [];               // накопленные выборы незавершённого размера
+  let hoverSnap = null;           // текущая привязка/курсор {s,z,kind}
+  let drag = null;                // активное перетаскивание размера
+  let selected = null;            // выделенный размер {kind,id}
+  let lastPointerType = 'mouse';  // тип последнего указателя (mouse/touch/pen)
 
   // ── Данные ──
   function findDtm(id) {
@@ -167,6 +240,38 @@ export function createSectionModal({ state }) {
   function surveyValues() {
     if (!ctx) return {};
     return (ctx.data && ctx.data[ctx.stringId]) || {};
+  }
+
+  // ── Память правок размеров по скважине ──
+  /** Стабильный ключ скважины для хранения правок размеров. */
+  function wellKeyOf(w) {
+    if (!w) return 'default';
+    if (w.key != null) return String(w.key);
+    if (w.num != null && w.num !== '') return 'n' + w.num;
+    return 'default';
+  }
+
+  /** Состояние размеров скважины: смещения авторазмеров, радиусы дуг, ручные и скрытые. */
+  function dimStateFor(w) {
+    const k = wellKeyOf(w);
+    let st = dimMemory.get(k);
+    if (!st) {
+      st = {
+        vert: 0,      // горизонтальный вынос вертикального размера между забоями, px
+        offset: 0,    // вертикальный вынос горизонтального размера отклонения, px
+        radii: {
+          slope: SLOPE_RADIUS,
+          proj: PROJ_WELL_RADIUS,
+          fact: FACT_WELL_RADIUS,
+          projFb: 34, // фолбэк-дуги у устья (нет горизонта zFloor)
+          factFb: 60,
+        },
+        manual: [],   // [{ id, type, ... }]
+        hidden: new Set(), // скрытые автоматические размеры (id)
+      };
+      dimMemory.set(k, st);
+    }
+    return st;
   }
 
   /** Ближайший к скважине наклонный сегмент → угол откоса; горизонтальный → горизонт. */
@@ -378,8 +483,8 @@ export function createSectionModal({ state }) {
   }
 
   /** Фолбэк: угол наклона скважины от горизонтали у устья. */
-  function drawWellAngle(g, cx, cy, well, color, radius, bg) {
-    if (!well) return;
+  function drawWellAngle(g, cx, cy, well, color, radius, bg, id) {
+    if (!well) return null;
     const ang = well.angle * DEG;
     g.strokeStyle = color;
     g.lineWidth = 1.5;
@@ -422,6 +527,12 @@ export function createSectionModal({ state }) {
     g.fillStyle = color;
     g.fillText(label, 0, 0);
     g.restore();
+
+    return {
+      kind: 'arc', id: id || null,
+      cx, cy, r: radius, a0: 0, a1: ang, ccw: false,
+      label: { x: lx - tw / 2, y: ly - 8, w: tw, h: 16 },
+    };
   }
 
   /**
@@ -478,6 +589,12 @@ export function createSectionModal({ state }) {
     g.fillStyle = color;
     g.fillText(label, 0, 0);
     g.restore();
+
+    return {
+      kind: 'arc', id: opts.id || null,
+      cx: vx, cy: vy, r: radius, a0: s0, a1: s1, ccw: false,
+      label: { x: lx - tw / 2, y: ly - 8, w: tw, h: 16 },
+    };
   }
 
   /** Продолжение линии горизонта z = zFloor влево до края canvas. */
@@ -495,35 +612,51 @@ export function createSectionModal({ state }) {
   }
 
   /** Углы: от горизонта zFloor, иначе фолбэк от горизонтали у устья. */
-  function drawAngles(g, X, Y, sc, C) {
+  function drawAngles(g, X, Y, sc, C, ds, hidden) {
+    const out = [];
+    const hid = hidden || new Set();
+    const radii = ds ? ds.radii : {
+      slope: SLOPE_RADIUS, proj: PROJ_WELL_RADIUS, fact: FACT_WELL_RADIUS,
+      projFb: 34, factFb: 60,
+    };
+
     if (sc.zFloor == null) {
       // Проектная .dtm не выбрана — углы от горизонтали у устья.
-      drawWellAngle(g, X(0), Y(sc.z0), sc.projWell, C.proj, 34, C.bg);
-      if (sc.factWell) {
+      if (!hid.has('projFb')) {
+        const h1 = drawWellAngle(g, X(0), Y(sc.z0), sc.projWell, C.proj, radii.projFb, C.bg, 'projFb');
+        if (h1) out.push(h1);
+      }
+      if (sc.factWell && !hid.has('factFb')) {
         const differs = sc.projWell && Math.abs(sc.factWell.angle - sc.projWell.angle) > 0.5;
         if (differs || !sc.projWell) {
           // Зазор 26 px между проектным и фактическим радиусами — как в основном режиме.
-          drawWellAngle(g, X(0), Y(sc.z0), sc.factWell, C.actual, sc.projWell ? 60 : 34, C.bg);
+          const h2 = drawWellAngle(g, X(0), Y(sc.z0), sc.factWell, C.actual,
+            sc.projWell ? radii.factFb : radii.projFb, C.bg, 'factFb');
+          if (h2) out.push(h2);
         }
       }
-      return;
+      return out;
     }
 
-    if (sc.slopeVertex) {
-      drawAngleArc(g, X, Y, sc.slopeVertex, SLOPE_RADIUS, C.proj,
-        `${sc.slopeVertex.angle.toFixed(0)}°`, { bg: C.bg });
+    if (sc.slopeVertex && !hid.has('slope')) {
+      const h = drawAngleArc(g, X, Y, sc.slopeVertex, radii.slope, C.proj,
+        `${sc.slopeVertex.angle.toFixed(0)}°`, { bg: C.bg, id: 'slope' });
+      if (h) out.push(h);
     }
-    if (sc.projWellVertex) {
-      drawAngleArc(g, X, Y, sc.projWellVertex, PROJ_WELL_RADIUS, C.proj,
-        `${sc.projWellVertex.angle.toFixed(0)}°`, { bg: C.bg });
+    if (sc.projWellVertex && !hid.has('proj')) {
+      const h = drawAngleArc(g, X, Y, sc.projWellVertex, radii.proj, C.proj,
+        `${sc.projWellVertex.angle.toFixed(0)}°`, { bg: C.bg, id: 'proj' });
+      if (h) out.push(h);
     }
-    if (sc.factWellVertex) {
+    if (sc.factWellVertex && !hid.has('fact')) {
       const differs = sc.projWell && Math.abs(sc.factWell.angle - sc.projWell.angle) > 0.5;
       if (differs || !sc.projWell) {
-        drawAngleArc(g, X, Y, sc.factWellVertex, FACT_WELL_RADIUS, C.actual,
-          `${sc.factWellVertex.angle.toFixed(0)}°`, { bg: C.bg });
+        const h = drawAngleArc(g, X, Y, sc.factWellVertex, radii.fact, C.actual,
+          `${sc.factWellVertex.angle.toFixed(0)}°`, { bg: C.bg, id: 'fact' });
+        if (h) out.push(h);
       }
     }
+    return out;
   }
 
   /**
@@ -531,14 +664,14 @@ export function createSectionModal({ state }) {
    * Горизонтальные выносные линии от обоих забоев идут вправо до общей
    * вертикальной размерной линии; подпись |z_факт − z_проект| без знака минус.
    */
-  function drawBottomVertical(g, X, Y, sc, C) {
-    if (!sc.projWell || !sc.factWell) return;
+  function drawBottomVertical(g, X, Y, sc, C, ds) {
+    if (!sc.projWell || !sc.factWell) return null;
     const dz = Math.abs(sc.factWell.z - sc.projWell.z);
-    if (dz < 0.05) return;
+    if (dz < 0.05) return null;
 
     const y1 = Y(sc.projWell.z), y2 = Y(sc.factWell.z);
-    // Размерная линия — правее обоих забоев.
-    const xDim = Math.max(X(sc.projWell.s), X(sc.factWell.s)) + 24;
+    // Размерная линия — правее обоих забоев (плюс пользовательский вынос).
+    const xDim = Math.max(X(sc.projWell.s), X(sc.factWell.s)) + 24 + (ds ? ds.vert : 0);
     const OVER = 4; // выход выносной линии за размерную, px
 
     g.strokeStyle = C.dimLine;
@@ -555,11 +688,19 @@ export function createSectionModal({ state }) {
     drawDimArrows(g, xDim, y1, xDim, y2, C.dimLine);
 
     // Подпись справа от размерной линии, без знака минус.
+    const label = `${dz.toFixed(1)} м`;
     g.fillStyle = C.dimLine;
     g.font = '11px system-ui, sans-serif';
     g.textAlign = 'left';
     g.textBaseline = 'middle';
-    g.fillText(`${dz.toFixed(1)} м`, xDim + 6, (y1 + y2) / 2);
+    const lx = xDim + 6, ly = (y1 + y2) / 2;
+    g.fillText(label, lx, ly);
+    const m = g.measureText(label);
+
+    return {
+      kind: 'vert', id: 'vert', x1: xDim, y1, x2: xDim, y2,
+      label: { x: lx, y: ly - 8, w: m.width, h: 16 },
+    };
   }
 
   /**
@@ -567,15 +708,15 @@ export function createSectionModal({ state }) {
    * фактической скважин. Размерная линия — ниже самого нижнего забоя и ниже
    * горизонта zFloor, чтобы не пересекаться с вертикальным перебуром.
    */
-  function drawBottomOffset(g, X, Y, sc, C) {
-    if (!sc.projWell || !sc.factWell) return;
-    const ds = Math.abs(sc.factWell.s - sc.projWell.s);
-    if (ds < 0.05) return;
+  function drawBottomOffset(g, X, Y, sc, C, ds) {
+    if (!sc.projWell || !sc.factWell) return null;
+    const dsS = Math.abs(sc.factWell.s - sc.projWell.s);
+    if (dsS < 0.05) return null;
 
     // Отметка размерной линии: ниже обоих забоев и ниже подошвы уступа.
     let zLow = Math.min(sc.projWell.z, sc.factWell.z);
     if (sc.zFloor != null) zLow = Math.min(zLow, sc.zFloor);
-    const yDim = Y(zLow) + 26; // 26 px ниже самой низкой точки
+    const yDim = Y(zLow) + 26 + (ds ? ds.offset : 0); // 26 px ниже самой низкой точки
     const x1 = X(sc.projWell.s), x2 = X(sc.factWell.s);
     const OVER = 4;
 
@@ -593,14 +734,460 @@ export function createSectionModal({ state }) {
     drawDimArrows(g, x1, yDim, x2, yDim, C.dimLine);
 
     // Подпись по центру, без знака минус.
+    const label = `${dsS.toFixed(1)} м`;
     g.fillStyle = C.dimLine;
     g.font = '11px system-ui, sans-serif';
     g.textAlign = 'center';
     g.textBaseline = 'top';
-    g.fillText(`${ds.toFixed(1)} м`, (x1 + x2) / 2, yDim + 6);
+    const lx = (x1 + x2) / 2, ly = yDim + 6;
+    g.fillText(label, lx, ly);
+    const m = g.measureText(label);
+
+    return {
+      kind: 'offset', id: 'offset', x1, y1: yDim, x2, y2: yDim,
+      label: { x: lx - m.width / 2, y: ly, w: m.width, h: 14 },
+    };
+  }
+
+  // ── Ручные размеры ──────────────────────────────────────────────────────────
+
+  /** Уникальный id ручного размера. */
+  function newDimId() {
+    return 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+
+  /**
+   * Линейный размер (строго горизонтальный или вертикальный).
+   * axis='h' — размерная линия горизонтальна, измеряется |ds|;
+   * axis='v' — размерная линия вертикальна, измеряется |dz|.
+   * offset — смещение размерной линии от точки A в px.
+   */
+  function drawLinearDim(g, X, Y, d, C) {
+    const x1 = X(d.s1), y1 = Y(d.z1), x2 = X(d.s2), y2 = Y(d.z2);
+    const off = d.offset || 0;
+    const sgn = off >= 0 ? 1 : -1;
+    const OVER = 4;
+
+    let ax1, ay1, ax2, ay2, nx, ny, label, lx, ly, align;
+
+    g.strokeStyle = C.dimLine;
+    g.lineWidth = 0.8;
+
+    if (d.axis === 'h') {
+      const yDim = y1 + off;
+      // Вертикальные выносные линии от точек до размерной линии.
+      g.beginPath();
+      g.moveTo(x1, y1); g.lineTo(x1, yDim + sgn * OVER);
+      g.moveTo(x2, y2); g.lineTo(x2, yDim + sgn * OVER);
+      g.stroke();
+
+      g.lineWidth = 1.2;
+      g.beginPath(); g.moveTo(x1, yDim); g.lineTo(x2, yDim); g.stroke();
+      drawDimArrows(g, x1, yDim, x2, yDim, C.dimLine);
+
+      label = `${Math.abs(d.s2 - d.s1).toFixed(1)} м`;
+      lx = (x1 + x2) / 2;
+      ly = yDim + sgn * 9;
+      align = 'center';
+      ax1 = x1; ay1 = yDim; ax2 = x2; ay2 = yDim;
+      nx = 0; ny = 1;
+    } else {
+      const xDim = x1 + off;
+      // Горизонтальные выносные линии от точек до размерной линии.
+      g.beginPath();
+      g.moveTo(x1, y1); g.lineTo(xDim + sgn * OVER, y1);
+      g.moveTo(x2, y2); g.lineTo(xDim + sgn * OVER, y2);
+      g.stroke();
+
+      g.lineWidth = 1.2;
+      g.beginPath(); g.moveTo(xDim, y1); g.lineTo(xDim, y2); g.stroke();
+      drawDimArrows(g, xDim, y1, xDim, y2, C.dimLine);
+
+      label = `${Math.abs(d.z2 - d.z1).toFixed(1)} м`;
+      lx = xDim + sgn * 9;
+      ly = (y1 + y2) / 2;
+      align = sgn > 0 ? 'left' : 'right';
+      ax1 = xDim; ay1 = y1; ax2 = xDim; ay2 = y2;
+      nx = 1; ny = 0;
+    }
+
+    g.font = '11px system-ui, sans-serif';
+    g.textAlign = align;
+    g.textBaseline = 'middle';
+    const m = g.measureText(label);
+    let bx = lx;
+    if (align === 'center') bx = lx - m.width / 2;
+    else if (align === 'right') bx = lx - m.width;
+    const by = ly - 8;
+    if (C.bg) {
+      g.fillStyle = C.bg;
+      g.fillRect(bx - 2, by, m.width + 4, 16);
+    }
+    g.fillStyle = C.dimLine;
+    g.fillText(label, lx, ly);
+
+    return {
+      kind: 'manual', id: d.id,
+      x1: ax1, y1: ay1, x2: ax2, y2: ay2, nx, ny,
+      label: { x: bx, y: by, w: m.width, h: 16 },
+    };
+  }
+
+  /**
+   * Параллельный размер: размерная линия параллельна AB, вынесена по нормали
+   * на offset px. Подпись — истинное расстояние hypot(ds, dz).
+   */
+  function drawParallelDim(g, X, Y, d, C) {
+    const x1 = X(d.s1), y1 = Y(d.z1), x2 = X(d.s2), y2 = Y(d.z2);
+    const dx = x2 - x1, dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.5) return null;
+
+    const ux = dx / len, uy = dy / len;
+    const nx = -uy, ny = ux;          // нормаль к размерной линии
+    const off = d.offset || 0;
+    const sgn = off >= 0 ? 1 : -1;
+    const OVER = 4;
+    const ext = off + sgn * OVER;
+
+    const ax1 = x1 + nx * off, ay1 = y1 + ny * off;
+    const ax2 = x2 + nx * off, ay2 = y2 + ny * off;
+
+    // Тонкие выносные линии от измеряемых точек до размерной линии.
+    g.strokeStyle = C.dimLine;
+    g.lineWidth = 0.8;
+    g.beginPath();
+    g.moveTo(x1, y1); g.lineTo(x1 + nx * ext, y1 + ny * ext);
+    g.moveTo(x2, y2); g.lineTo(x2 + nx * ext, y2 + ny * ext);
+    g.stroke();
+
+    // Размерная линия со стрелками по ГОСТ.
+    g.lineWidth = 1.2;
+    g.beginPath(); g.moveTo(ax1, ay1); g.lineTo(ax2, ay2); g.stroke();
+    drawDimArrows(g, ax1, ay1, ax2, ay2, C.dimLine);
+
+    // Подпись «X.X м» снаружи размерной линии.
+    const dist = Math.hypot(d.s2 - d.s1, d.z2 - d.z1);
+    const label = `${dist.toFixed(1)} м`;
+    const mx = (ax1 + ax2) / 2 + nx * sgn * 9;
+    const my = (ay1 + ay2) / 2 + ny * sgn * 9;
+    g.font = '11px system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    const m = g.measureText(label);
+    if (C.bg) {
+      g.fillStyle = C.bg;
+      g.fillRect(mx - m.width / 2 - 2, my - 8, m.width + 4, 16);
+    }
+    g.fillStyle = C.dimLine;
+    g.fillText(label, mx, my);
+
+    return {
+      kind: 'manual', id: d.id,
+      x1: ax1, y1: ay1, x2: ax2, y2: ay2, nx, ny,
+      label: { x: mx - m.width / 2, y: my - 8, w: m.width, h: 16 },
+    };
+  }
+
+  /**
+   * Угловой размер между двумя прямыми. Вершина — пересечение прямых,
+   * сектор выбирается по точке третьего тапа, радиус — расстояние до неё.
+   */
+  function drawAngleDim(g, X, Y, d, C) {
+    const v = lineIntersect(d.l1, d.l2);
+    if (!v) return null;
+    const vx = X(v.s), vy = Y(v.z);
+
+    // Направления прямых в экранных координатах (через переданные X/Y,
+    // чтобы корректно работать и при экспорте PNG с другим масштабом).
+    const p1ax = X(d.l1.s1), p1ay = Y(d.l1.z1);
+    const p1bx = X(d.l1.s2), p1by = Y(d.l1.z2);
+    const p2ax = X(d.l2.s1), p2ay = Y(d.l2.z1);
+    const p2bx = X(d.l2.s2), p2by = Y(d.l2.z2);
+
+    let a1 = Math.atan2(p1by - p1ay, p1bx - p1ax);
+    let a2 = Math.atan2(p2by - p2ay, p2bx - p2ax);
+
+    const tapX = X(d.tapS), tapY = Y(d.tapZ);
+    const tapAng = Math.atan2(tapY - vy, tapX - vx);
+    a1 = rayToward(a1, tapAng);
+    a2 = rayToward(a2, tapAng);
+
+    const delta = normAngle(a2 - a1);
+    if (Math.abs(delta) < 1e-4) return null;
+
+    const r = Math.max(20, d.radius || 60);
+    const aEnd = a1 + delta;
+    const ccw = delta < 0;
+
+    g.strokeStyle = C.dimLine;
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.arc(vx, vy, r, a1, aEnd, ccw);
+    g.stroke();
+
+    // Залитые стрелки по касательной на концах дуги.
+    const t1 = a1 + (delta > 0 ? Math.PI / 2 : -Math.PI / 2);
+    drawArrow(g, vx + Math.cos(a1) * r, vy + Math.sin(a1) * r, t1 + Math.PI, C.dimLine);
+    const t2 = aEnd + (delta > 0 ? Math.PI / 2 : -Math.PI / 2);
+    drawArrow(g, vx + Math.cos(aEnd) * r, vy + Math.sin(aEnd) * r, t2, C.dimLine);
+
+    // Подпись по касательной посередине дуги с компактной подложкой.
+    const mid = a1 + delta / 2;
+    const lr = r + 7;
+    const lx = vx + Math.cos(mid) * lr;
+    const ly = vy + Math.sin(mid) * lr;
+    const label = `${(Math.abs(delta) / DEG).toFixed(0)}°`;
+
+    g.save();
+    g.translate(lx, ly);
+    let rot = normAngle(mid + Math.PI / 2);
+    if (rot > Math.PI / 2 || rot <= -Math.PI / 2) rot += Math.PI;
+    g.rotate(rot);
+    g.font = '11px system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    const m = g.measureText(label);
+    const tw = m.width;
+    const asc = m.actualBoundingBoxAscent || 6;
+    const desc = m.actualBoundingBoxDescent || 6;
+    if (C.bg) {
+      g.fillStyle = C.bg;
+      g.fillRect(-tw / 2 - 2, -asc - 1, tw + 4, asc + desc + 2);
+    }
+    g.fillStyle = C.dimLine;
+    g.fillText(label, 0, 0);
+    g.restore();
+
+    return {
+      // kind:'manual' — чтобы удаление/перетаскивание шли по ручной ветке,
+      // arc:true — чтобы hit-test и подсветка понимали дуговую геометрию.
+      kind: 'manual', id: d.id, arc: true,
+      cx: vx, cy: vy, r, a0: a1, a1: aEnd, ccw,
+      label: { x: lx - tw / 2, y: ly - 8, w: tw, h: 16 },
+    };
+  }
+
+  /** Диспетчер отрисовки ручного размера по типу. */
+  function drawManualDim(g, X, Y, d, C) {
+    if (d.type === 'angle') return drawAngleDim(g, X, Y, d, C);
+    if (d.type === 'linear') return drawLinearDim(g, X, Y, d, C);
+    // Старые/неизвестные записи трактуем как параллельный размер.
+    return drawParallelDim(g, X, Y, d, C);
+  }
+
+  /** Маркер привязки: квадрат — точка, ромб — линия, круг — свободные координаты. */
+  function drawSnapMarker(g, x, y, kind, C) {
+    g.save();
+    g.strokeStyle = C.actual;
+    g.lineWidth = 1.5;
+    if (kind === 'point') {
+      g.strokeRect(x - 4, y - 4, 8, 8);
+    } else if (kind === 'line') {
+      g.beginPath();
+      g.moveTo(x, y - 5); g.lineTo(x + 5, y); g.lineTo(x, y + 5); g.lineTo(x - 5, y);
+      g.closePath();
+      g.stroke();
+    } else {
+      g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.stroke();
+    }
+    g.restore();
+  }
+
+  /** Предпросмотр ручного размера: привязка, выбранные точки и резиновая линия. */
+  function drawDimPreview(g, X, Y, C) {
+    // Подсветка уже выбранных элементов.
+    for (const p of pending) {
+      if (p.line) {
+        g.save();
+        g.strokeStyle = C.actual;
+        g.lineWidth = 2;
+        g.setLineDash([6, 4]);
+        g.beginPath();
+        g.moveTo(X(p.line.s1), Y(p.line.z1));
+        g.lineTo(X(p.line.s2), Y(p.line.z2));
+        g.stroke();
+        g.restore();
+      } else {
+        g.fillStyle = C.actual;
+        g.beginPath(); g.arc(X(p.s), Y(p.z), 4, 0, Math.PI * 2); g.fill();
+      }
+    }
+
+    // Маркер привязки под курсором/пальцем.
+    if (hoverSnap) drawSnapMarker(g, X(hoverSnap.s), Y(hoverSnap.z), hoverSnap.kind, C);
+
+    // Резиновая линия от последней выбранной точки.
+    if (pending.length && !pending[0].line && hoverSnap) {
+      const A = pending[pending.length - 1];
+      g.save();
+      g.setLineDash([5, 4]);
+      g.strokeStyle = C.dimLine;
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(X(A.s), Y(A.z));
+      g.lineTo(X(hoverSnap.s), Y(hoverSnap.z));
+      g.stroke();
+      g.restore();
+    }
+  }
+
+  /** Яркая подсветка выделенного размера. */
+  function drawHighlight(g, h, C) {
+    g.save();
+    g.strokeStyle = C.actual;
+    g.globalAlpha = 0.35;
+    g.lineWidth = 6;
+    if (h.kind === 'arc' || h.arc) {
+      g.beginPath();
+      g.arc(h.cx, h.cy, h.r, h.a0, h.a1, !!h.ccw);
+      g.stroke();
+    } else {
+      g.beginPath();
+      g.moveTo(h.x1, h.y1);
+      g.lineTo(h.x2, h.y2);
+      g.stroke();
+    }
+    g.globalAlpha = 1;
+    if (h.label) {
+      g.lineWidth = 1.5;
+      g.strokeRect(h.label.x - 2, h.label.y - 1, h.label.w + 4, h.label.h + 2);
+    }
+    g.restore();
+  }
+
+  // ── Привязка и hit-test ─────────────────────────────────────────────────────
+
+  function screenToWorld(px, py) {
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    return { s: (px - W / 2) / cam.scale + cam.s, z: (H / 2 - py) / cam.scale + cam.z };
+  }
+
+  function worldToScreen(s, z) {
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    return { x: (s - cam.s) * cam.scale + W / 2, y: H / 2 - (z - cam.z) * cam.scale };
+  }
+
+  /** Характерные точки для магнитной привязки ручных размеров. */
+  function snapPoints() {
+    const out = [];
+    if (!scene) return out;
+    out.push({ s: 0, z: scene.z0 });                                   // устье
+    if (scene.projWell) out.push({ s: scene.projWell.s, z: scene.projWell.z });
+    if (scene.factWell) out.push({ s: scene.factWell.s, z: scene.factWell.z });
+    for (const seg of scene.projSegs) {
+      out.push({ s: seg.s1, z: seg.z1 }, { s: seg.s2, z: seg.z2 });    // узлы профиля
+    }
+    for (const seg of scene.factSegs) {
+      out.push({ s: seg.s1, z: seg.z1 }, { s: seg.s2, z: seg.z2 });
+    }
+    if (scene.slopeVertex) out.push({ s: scene.slopeVertex.s, z: scene.slopeVertex.z });
+    if (scene.projWellVertex) out.push({ s: scene.projWellVertex.s, z: scene.projWellVertex.z });
+    if (scene.factWellVertex) out.push({ s: scene.factWellVertex.s, z: scene.factWellVertex.z });
+    return out;
+  }
+
+  /** Все линии чертежа для привязки: оси скважин, сегменты .dtm, горизонт. */
+  function snapLines() {
+    const out = [];
+    if (!scene) return out;
+    if (scene.projWell) {
+      out.push({ s1: 0, z1: scene.z0, s2: scene.projWell.s, z2: scene.projWell.z });
+    }
+    if (scene.factWell) {
+      out.push({ s1: 0, z1: scene.z0, s2: scene.factWell.s, z2: scene.factWell.z });
+    }
+    // Пунктирное продолжение фактической скважины до горизонта.
+    if (scene.factWell && scene.factWellVertex && scene.zFloor != null &&
+        scene.factWell.z > scene.zFloor) {
+      out.push({
+        s1: scene.factWell.s, z1: scene.factWell.z,
+        s2: scene.factWellVertex.s, z2: scene.zFloor,
+      });
+    }
+    for (const seg of scene.projSegs) out.push({ s1: seg.s1, z1: seg.z1, s2: seg.s2, z2: seg.z2 });
+    for (const seg of scene.factSegs) out.push({ s1: seg.s1, z1: seg.z1, s2: seg.s2, z2: seg.z2 });
+    if (scene.zFloor != null) {
+      out.push({ s1: scene.sMin, z1: scene.zFloor, s2: scene.sMax, z2: scene.zFloor });
+    }
+    return out;
+  }
+
+  function distToSeg(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    if (len2 < 1e-9) return Math.hypot(px - x1, py - y1);
+    let t = ((px - x1) * dx + (py - y1) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (x1 + dx * t), py - (y1 + dy * t));
+  }
+
+  function inBox(px, py, b) {
+    return !!b && px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h;
+  }
+
+  /** Ближайшая линия чертежа в радиусе (для углового размера). */
+  function findLineSnap(px, py, radius) {
+    let best = null, bestD = radius;
+    for (const ln of snapLines()) {
+      const a = worldToScreen(ln.s1, ln.z1);
+      const b = worldToScreen(ln.s2, ln.z2);
+      const d = distToSeg(px, py, a.x, a.y, b.x, b.y);
+      if (d <= bestD) { bestD = d; best = { line: ln, dist: d }; }
+    }
+    return best;
+  }
+
+  /**
+   * Привязка с приоритетом: точки → линии → свободные координаты.
+   * Возвращает {s,z,kind} или null.
+   */
+  function findSnap(px, py, radius) {
+    // 1. Характерные точки.
+    let best = null, bestD = radius;
+    for (const p of snapPoints()) {
+      const sp = worldToScreen(p.s, p.z);
+      const d = Math.hypot(sp.x - px, sp.y - py);
+      if (d <= bestD) { bestD = d; best = { s: p.s, z: p.z, kind: 'point' }; }
+    }
+    if (best) return best;
+
+    // 2. Ближайшая точка на любом отрезке.
+    const ls = findLineSnap(px, py, radius);
+    if (ls) {
+      const a = worldToScreen(ls.line.s1, ls.line.z1);
+      const b = worldToScreen(ls.line.s2, ls.line.z2);
+      const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+      let t = len2 > 1e-9 ? ((px - a.x) * dx + (py - a.y) * dy) / len2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      const wp = screenToWorld(a.x + dx * t, a.y + dy * t);
+      return { s: wp.s, z: wp.z, kind: 'line' };
+    }
+    return null;
+  }
+
+  /** Поиск размера под указателем (сверху вниз — ручные приоритетнее). */
+  function hitTest(px, py) {
+    const tol = lastPointerType === 'touch' ? HIT_TOL_TOUCH : HIT_TOL_MOUSE;
+    for (let i = hits.length - 1; i >= 0; i--) {
+      const h = hits[i];
+      if (h.kind === 'arc' || h.arc) {
+        const d = Math.hypot(px - h.cx, py - h.cy);
+        if (Math.abs(d - h.r) <= tol) {
+          const a = Math.atan2(py - h.cy, px - h.cx);
+          if (angleInArc(a, h.a0, h.a1, !!h.ccw)) return h;
+        }
+        if (inBox(px, py, h.label)) return h;
+      } else {
+        if (distToSeg(px, py, h.x1, h.y1, h.x2, h.y2) <= tol) return h;
+        if (inBox(px, py, h.label)) return h;
+      }
+    }
+    return null;
   }
 
   function renderScene(g, W, H, camera, exportMode) {
+    if (!exportMode) hits = [];
     const C = themeColors(exportMode);
     g.save();
     g.fillStyle = C.bg;
@@ -691,15 +1278,39 @@ export function createSectionModal({ state }) {
       g.fillText(`${scene.factWell.depth.toFixed(1)} м`, dx, dy);
     }
 
+    const ds = dimStateFor(scene.well);
+    const hidden = ds.hidden || new Set();
+
     // Авторазмеры по проектной поверхности: горизонт и углы.
     if (scene.hasProj && scene.projDims) {
       drawHorizonLine(g, X, Y, scene, C);
     }
     // Линейные размеры между забоями (проект vs факт): вертикаль и горизонталь.
-    drawBottomVertical(g, X, Y, scene, C);
-    drawBottomOffset(g, X, Y, scene, C);
+    if (!hidden.has('vert')) {
+      const hv = drawBottomVertical(g, X, Y, scene, C, ds);
+      if (hv && !exportMode) hits.push(hv);
+    }
+    if (!hidden.has('offset')) {
+      const ho = drawBottomOffset(g, X, Y, scene, C, ds);
+      if (ho && !exportMode) hits.push(ho);
+    }
     // Углы: от горизонта zFloor, иначе фолбэк от горизонтали у устья.
-    drawAngles(g, X, Y, scene, C);
+    const arcHits = drawAngles(g, X, Y, scene, C, ds, hidden);
+    if (!exportMode) hits.push(...arcHits);
+
+    // Ручные размеры (в памяти по скважине) — всегда, в т.ч. в экспорт PNG.
+    for (const d of ds.manual) {
+      const hm = drawManualDim(g, X, Y, d, C);
+      if (hm && !exportMode) hits.push(hm);
+    }
+    // Предпросмотр незавершённого ручного размера.
+    if (!exportMode && dimTool) drawDimPreview(g, X, Y, C);
+
+    // Подсветка выделенного размера (после построения hits).
+    if (!exportMode && selected) {
+      const h = hits.find(x => x.kind === selected.kind && x.id === selected.id);
+      if (h) drawHighlight(g, h, C);
+    }
 
     g.restore();
   }
@@ -770,6 +1381,11 @@ export function createSectionModal({ state }) {
   }
 
   function rebuild(refit) {
+    // Смена скважины/поверхности/ширины сбрасывает незавершённый замер и выделение.
+    pending = [];
+    hoverSnap = null;
+    selected = null;
+    updateDeleteBtn();
     buildScene();
     if (refit || !fitted) fitView();
     draw();
@@ -843,14 +1459,268 @@ export function createSectionModal({ state }) {
     draw();
   }
 
+  /** Применение активного перетаскивания размера к состоянию скважины. */
+  function applyDrag(px, py) {
+    if (!scene || !drag) return;
+    const ds = dimStateFor(scene.well);
+    if (drag.kind === 'vert') {
+      // Вертикальный размер: вынос по горизонтали.
+      ds.vert = drag.startOffset + (px - drag.startX);
+    } else if (drag.kind === 'offset') {
+      // Горизонтальный размер: вынос по вертикали.
+      ds.offset = drag.startOffset + (py - drag.startY);
+    } else if (drag.kind === 'arc') {
+      // Дуга автоугла: радиус = расстояние от вершины до курсора (мин. 20 px).
+      const r = Math.hypot(px - drag.cx, py - drag.cy);
+      ds.radii[drag.id] = Math.max(20, r);
+    } else if (drag.kind === 'manual') {
+      const d = ds.manual.find(m => m.id === drag.id);
+      if (!d) return;
+      if (d.type === 'angle') {
+        // Радиус дуги ручного угла.
+        d.radius = Math.max(20, Math.hypot(px - drag.cx, py - drag.cy));
+      } else if (d.type === 'parallel') {
+        // Вынос вдоль нормали к размерной линии.
+        const proj = (px - drag.startX) * drag.nx + (py - drag.startY) * drag.ny;
+        d.offset = drag.startOffset + proj;
+      } else {
+        // Линейный: горизонтальный вынос по Y, вертикальный — по X.
+        if (d.axis === 'h') d.offset = drag.startOffset + (py - drag.startY);
+        else d.offset = drag.startOffset + (px - drag.startX);
+      }
+    }
+    draw();
+  }
+
+  /** Обновление подсветки кнопок инструментов. */
+  function updateToolButtons() {
+    if (btnLinear) btnLinear.classList.toggle('active', dimTool === 'linear');
+    if (btnParallel) btnParallel.classList.toggle('active', dimTool === 'parallel');
+    if (btnAngle) btnAngle.classList.toggle('active', dimTool === 'angle');
+  }
+
+  /** Кнопка «Удалить» активна только при выделенном размере. */
+  function updateDeleteBtn() {
+    if (!btnDelete) return;
+    const on = !!selected;
+    btnDelete.disabled = !on;
+    btnDelete.classList.toggle('active', on);
+  }
+
+  /** Включение/выключение режима простановки (повторный тап выключает). */
+  function setDimTool(tool) {
+    dimTool = (dimTool === tool) ? null : tool;
+    pending = [];
+    hoverSnap = null;
+    selected = null;
+    updateDeleteBtn();
+    updateToolButtons();
+    canvas.style.cursor = dimTool ? 'crosshair' : '';
+    draw();
+  }
+
+  /** Удаление выделенного ручного размера или скрытие автоматического. */
+  function deleteSelected() {
+    if (!selected || !scene) return;
+    const ds = dimStateFor(scene.well);
+    if (selected.kind === 'manual') {
+      const i = ds.manual.findIndex(m => m.id === selected.id);
+      if (i >= 0) ds.manual.splice(i, 1);
+    } else if (selected.id) {
+      ds.hidden.add(selected.id);
+    }
+    selected = null;
+    updateDeleteBtn();
+    draw();
+  }
+
+  /** Обработка тапа в режиме простановки размера. */
+  function handleDimTap(px, py, isTouch) {
+    if (!scene) return;
+    const radius = isTouch ? SNAP_RADIUS_TOUCH : SNAP_RADIUS_MOUSE;
+
+    // Угловой размер: две линии + сектор/радиус.
+    if (dimTool === 'angle') {
+      const ls = findLineSnap(px, py, radius);
+      if (!ls) return;
+      if (pending.length === 0) {
+        pending.push({ line: ls.line });
+      } else if (pending.length === 1) {
+        if (isParallel(pending[0].line, ls.line)) return;
+        pending.push({ line: ls.line });
+      } else {
+        const v = lineIntersect(pending[0].line, pending[1].line);
+        if (!v) { pending = []; draw(); return; }
+        const vp = worldToScreen(v.s, v.z);
+        const r = Math.max(20, Math.hypot(px - vp.x, py - vp.y));
+        const tap = screenToWorld(px, py);
+        const ds = dimStateFor(scene.well);
+        ds.manual.push({
+          id: newDimId(), type: 'angle',
+          l1: { ...pending[0].line }, l2: { ...pending[1].line },
+          radius: r, tapS: tap.s, tapZ: tap.z,
+        });
+        pending = [];
+      }
+      draw();
+      return;
+    }
+
+    // Линейный / параллельный: две точки + положение размерной линии.
+    const snap = findSnap(px, py, radius);
+    const pt = snap || screenToWorld(px, py);
+
+    if (pending.length === 0) {
+      pending.push({ s: pt.s, z: pt.z });
+    } else if (pending.length === 1) {
+      const A = pending[0];
+      if (Math.hypot(pt.s - A.s, pt.z - A.z) < 1e-6) return;
+      pending.push({ s: pt.s, z: pt.z });
+    } else {
+      const A = pending[0], B = pending[1];
+      const ds = dimStateFor(scene.well);
+      const sa = worldToScreen(A.s, A.z);
+      const sb = worldToScreen(B.s, B.z);
+
+      if (dimTool === 'linear') {
+        // Смещение тапа от середины AB: больше по вертикали → горизонтальный размер.
+        const midX = (sa.x + sb.x) / 2, midY = (sa.y + sb.y) / 2;
+        const dxTap = Math.abs(px - midX), dyTap = Math.abs(py - midY);
+        if (dyTap >= dxTap) {
+          ds.manual.push({
+            id: newDimId(), type: 'linear', axis: 'h',
+            s1: A.s, z1: A.z, s2: B.s, z2: B.z,
+            offset: py - sa.y,
+          });
+        } else {
+          ds.manual.push({
+            id: newDimId(), type: 'linear', axis: 'v',
+            s1: A.s, z1: A.z, s2: B.s, z2: B.z,
+            offset: px - sa.x,
+          });
+        }
+      } else {
+        // Параллельный: вынос по нормали к AB.
+        const dx = sb.x - sa.x, dy = sb.y - sa.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const nx = -dy / len, ny = dx / len;
+        const off = (px - sa.x) * nx + (py - sa.y) * ny;
+        ds.manual.push({
+          id: newDimId(), type: 'parallel',
+          s1: A.s, z1: A.z, s2: B.s, z2: B.z,
+          offset: off,
+        });
+      }
+      pending = [];
+    }
+    // Обновляем маркер привязки под местом тапа (важно для тачскрина).
+    hoverSnap = { s: pt.s, z: pt.z, kind: snap ? snap.kind : 'free' };
+    draw();
+  }
+
   canvas.addEventListener('pointerdown', e => {
+    lastPointerType = e.pointerType || 'mouse';
+    if (e.button === 2) return; // правый клик не используется
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left, py = e.clientY - rect.top;
+
+    // Режим простановки размеров: тап задаёт точки/линии.
+    if (dimTool && scene) {
+      if (e.button !== 0) return;
+      handleDimTap(px, py, lastPointerType === 'touch');
+      e.preventDefault();
+      return;
+    }
+
+    // Выделение и перетаскивание размера перехватывают событие — canvas не панорамируется.
+    const hit = hitTest(px, py);
+    if (hit && scene) {
+      selected = { kind: hit.kind, id: hit.id };
+      updateDeleteBtn();
+      const ds = dimStateFor(scene.well);
+      if (hit.kind === 'arc') {
+        drag = { kind: 'arc', id: hit.id, cx: hit.cx, cy: hit.cy };
+      } else if (hit.kind === 'manual') {
+        const d = ds.manual.find(m => m.id === hit.id);
+        if (d && d.type === 'angle') {
+          drag = { kind: 'manual', id: hit.id, type: 'angle', cx: hit.cx, cy: hit.cy };
+        } else if (d && d.type === 'parallel') {
+          drag = {
+            kind: 'manual', id: hit.id, type: 'parallel',
+            startX: px, startY: py, startOffset: d.offset || 0,
+            nx: hit.nx, ny: hit.ny,
+          };
+        } else {
+          drag = {
+            kind: 'manual', id: hit.id, type: 'linear',
+            axis: d ? d.axis : 'h',
+            startX: px, startY: py, startOffset: d ? (d.offset || 0) : 0,
+          };
+        }
+      } else {
+        drag = {
+          kind: hit.kind, startX: px, startY: py,
+          startOffset: hit.kind === 'vert' ? ds.vert : ds.offset,
+        };
+      }
+      canvas.setPointerCapture(e.pointerId);
+      canvas.style.cursor = 'grabbing';
+      e.preventDefault();
+      draw();
+      return;
+    }
+
+    // Пустое место — снять выделение и начать панорамирование.
+    if (selected) {
+      selected = null;
+      updateDeleteBtn();
+      draw();
+    }
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.size === 2) lastPinch = pinchInfo();
   });
 
   canvas.addEventListener('pointermove', e => {
-    if (!pointers.has(e.pointerId)) return;
+    lastPointerType = e.pointerType || lastPointerType;
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left, py = e.clientY - rect.top;
+
+    // Активное перетаскивание размера.
+    if (drag) { applyDrag(px, py); return; }
+
+    // Режим простановки: подсветка привязки под курсором/пальцем.
+    if (dimTool && scene) {
+      const radius = lastPointerType === 'touch' ? SNAP_RADIUS_TOUCH : SNAP_RADIUS_MOUSE;
+      if (dimTool === 'angle') {
+        const ls = findLineSnap(px, py, radius);
+        if (ls) {
+          const a = worldToScreen(ls.line.s1, ls.line.z1);
+          const b = worldToScreen(ls.line.s2, ls.line.z2);
+          const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+          let t = len2 > 1e-9 ? ((px - a.x) * dx + (py - a.y) * dy) / len2 : 0;
+          t = Math.max(0, Math.min(1, t));
+          const wp = screenToWorld(a.x + dx * t, a.y + dy * t);
+          hoverSnap = { s: wp.s, z: wp.z, kind: 'line' };
+        } else {
+          hoverSnap = null;
+        }
+      } else {
+        const snap = findSnap(px, py, radius);
+        const pt = snap || screenToWorld(px, py);
+        hoverSnap = { s: pt.s, z: pt.z, kind: snap ? snap.kind : 'free' };
+      }
+      canvas.style.cursor = 'crosshair';
+      draw();
+      return;
+    }
+
+    if (!pointers.has(e.pointerId)) {
+      // Наведение на размер — курсор «grab».
+      canvas.style.cursor = hitTest(px, py) ? 'grab' : '';
+      return;
+    }
+
     const prev = pointers.get(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -866,11 +1736,46 @@ export function createSectionModal({ state }) {
   });
 
   function endPointer(e) {
+    if (drag) {
+      drag = null;
+      canvas.style.cursor = dimTool ? 'crosshair' : '';
+      draw();
+      return;
+    }
     pointers.delete(e.pointerId);
     if (pointers.size < 2) lastPinch = null;
   }
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
+
+  // Правый клик не используется для удаления — просто гасим контекстное меню.
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  // Esc — отмена замера/режима/выделения; Delete/Backspace — удаление выделенного.
+  document.addEventListener('keydown', e => {
+    if (modal.hidden) return;
+    const tag = (e.target && e.target.tagName) || '';
+    const inField = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+
+    if (e.key === 'Escape') {
+      if (pending.length) {
+        pending = [];
+        draw();
+      } else if (dimTool) {
+        setDimTool(null);
+      } else if (selected) {
+        selected = null;
+        updateDeleteBtn();
+        draw();
+      }
+      return;
+    }
+
+    if ((e.key === 'Delete' || e.key === 'Backspace') && !inField && selected) {
+      e.preventDefault();
+      deleteSelected();
+    }
+  });
 
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
@@ -916,6 +1821,11 @@ export function createSectionModal({ state }) {
   btnNext.addEventListener('click', () => stepWell(1));
   btnFit.addEventListener('click', () => { fitView(); draw(); });
 
+  if (btnLinear) btnLinear.addEventListener('click', () => setDimTool('linear'));
+  if (btnParallel) btnParallel.addEventListener('click', () => setDimTool('parallel'));
+  if (btnAngle) btnAngle.addEventListener('click', () => setDimTool('angle'));
+  if (btnDelete) btnDelete.addEventListener('click', deleteSelected);
+
   function close() { modal.hidden = true; }
   btnClose.addEventListener('click', close);
   backdrop.addEventListener('click', close);
@@ -929,6 +1839,14 @@ export function createSectionModal({ state }) {
   function open(context) {
     ctx = context;
     fitted = false;
+    pending = [];
+    hoverSnap = null;
+    drag = null;
+    selected = null;
+    dimTool = null;
+    updateToolButtons();
+    updateDeleteBtn();
+    canvas.style.cursor = '';
     populateDtms();
     populateWells();
     modal.hidden = false;
