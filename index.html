@@ -105,6 +105,8 @@
 
     <button id="surveyBtn" class="badge-text" title="Промер БВР">БВР</button>
 
+    <button id="planExportBtn" class="badge-text plan-export-btn" title="Экспорт плана БВР">Экспорт плана</button>
+
     <button id="georef" class="btn-pdf" title="Привязать PDF">
       <span class="corner corner-tl"></span>
       <span class="corner corner-tr"></span>
@@ -352,6 +354,42 @@
     </div>
     <div class="section-canvas-wrap">
       <canvas id="sectionCanvas"></canvas>
+    </div>
+  </div>
+</div>
+
+<div id="planExportModal" hidden>
+  <div class="modal-backdrop"></div>
+  <div class="modal-body modal-body-plan">
+    <div class="modal-title">Экспорт плана БВР</div>
+    <div class="plan-export-form">
+      <label class="plan-field">Формат
+        <select id="planFormat">
+          <option value="png">PNG (А4)</option>
+          <option value="pdf">PDF (А4)</option>
+        </select>
+      </label>
+      <label class="plan-field">Ориентация
+        <select id="planOrientation">
+          <option value="portrait">Книжная</option>
+          <option value="landscape">Альбомная</option>
+        </select>
+      </label>
+      <label class="plan-field">Область
+        <select id="planArea">
+          <option value="all">Весь блок</option>
+          <option value="view">Текущий вид</option>
+        </select>
+      </label>
+      <label class="plan-field">Исполнитель
+        <input id="planAuthor" type="text" placeholder="Фамилия И.О." autocomplete="off">
+      </label>
+    </div>
+    <div class="modal-actions">
+      <button id="planCancel">Отмена</button>
+      <div class="modal-actions-right">
+        <button id="planDownload" class="primary">Скачать</button>
+      </div>
     </div>
   </div>
 </div>

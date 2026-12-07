@@ -8,6 +8,7 @@ import { createGeorefModal } from './ui/georef.js';
 import { createPdfPagesModal } from './ui/pdfPages.js';
 import { createImportHandler } from './ui/importFiles.js';
 import { createSurveyModal } from './ui/survey.js';
+import { createPlanExport } from './ui/planExport.js';
 import { state } from './state.js';
 
 const $ = id => document.getElementById(id);
@@ -76,6 +77,9 @@ const streamsModal = createStreamsModal({
 const pdfPagesModal = createPdfPagesModal();
 
 const surveyModal = createSurveyModal({ state });
+
+// Экспорт плана БВР на лист А4 (PNG / PDF).
+const planExport = createPlanExport({ state, r2, onInfo: setInfo });
 
 const georefUI = createGeorefModal({
   onApply: (layer, T, rms, count) => {
@@ -222,6 +226,7 @@ $('fit').addEventListener('click', () => redraw(true));
 $('streamsBtn').addEventListener('click', () => streamsModal.open());
 $('fieldsBtn').addEventListener('click', () => fieldsModal.open());
 $('surveyBtn').addEventListener('click', () => surveyModal.open());
+$('planExportBtn').addEventListener('click', () => planExport.open());
 
 // ---------- ИЗМЕРЕНИЕ ----------
 $('measureBtn').addEventListener('click', async () => {

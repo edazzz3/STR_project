@@ -468,13 +468,13 @@ label.switch input:checked + .track::after {
 }
 
 /* ── Модалки ─────────────────────────────────────── */
-#fieldsModal, #streamsModal, #georefModal, #pdfPagesModal, #surveyModal, #surveyInfoModal, #sectionModal {
+#fieldsModal, #streamsModal, #georefModal, #pdfPagesModal, #surveyModal, #surveyInfoModal, #sectionModal, #planExportModal {
   position: fixed; inset: 0; z-index: 20;
   display: flex; align-items: center; justify-content: center;
 }
 #fieldsModal[hidden], #streamsModal[hidden], #georefModal[hidden],
 #pdfPagesModal[hidden], #surveyModal[hidden], #surveyInfoModal[hidden],
-#sectionModal[hidden] { display: none; }
+#sectionModal[hidden], #planExportModal[hidden] { display: none; }
 
 /* Модал разреза — поверх окна БВР */
 #sectionModal { z-index: 25; }
@@ -975,6 +975,42 @@ label.switch input:checked + .track::after {
 }
 #sectionCanvas:active { cursor: grabbing; }
 
+/* ── Модал экспорта плана БВР ────────────────────── */
+.modal-body-plan {
+  width: 360px;
+  min-width: 300px;
+  max-width: 92vw;
+}
+.plan-export-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px;
+}
+.plan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.plan-field select,
+.plan-field input {
+  min-height: 38px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 14px;
+  background: var(--bg-elev);
+  color: var(--text);
+}
+.plan-field input:focus {
+  outline: none;
+  border-color: var(--accent-1);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-1) 25%, transparent);
+}
+
 button[hidden] { display: none !important; }
 
 /* ── Мобильный адаптив ───────────────────────────── */
@@ -1008,6 +1044,7 @@ button[hidden] { display: none !important; }
   .chk-icon-stack svg { width: 18px; height: 13px; }
 
   .badge-text { padding: 0 7px; font-size: 10px; letter-spacing: 0; }
+  .plan-export-btn { padding: 0 7px; font-size: 10px; letter-spacing: 0; }
 
   .btn-pdf { padding: 0 8px; font-size: 10px; letter-spacing: 0; }
   .btn-pdf .corner { width: 4px; height: 4px; }
@@ -1061,6 +1098,7 @@ button[hidden] { display: none !important; }
   .icon-btn svg, .chk-icon svg { width: 14px; height: 14px; }
   .chk-icon-stack svg { width: 16px; height: 11px; }
   .badge-text { padding: 0 6px; font-size: 9px; }
+  .plan-export-btn { padding: 0 6px; font-size: 9px; }
   .btn-pdf { padding: 0 6px; font-size: 9px; }
   label.switch .track { width: 40px; height: 20px; }
   label.switch .track::after { width: 14px; height: 14px; }

@@ -517,6 +517,8 @@ export function createRender2d({
 
   return {
     draw, fit, resize, bounds, pickPoint, screenToPdf, resetHighlight,
+    // Текущая камера 2D — нужна экспорту плана для режима «Текущий вид».
+    getView: () => ({ cx: view.cx, cy: view.cy, s: view.s, ox: view.ox, oy: view.oy }),
     setMeasureMode,
     isMeasureActive: () => measureActive,
     setTheme() { draw(); },
