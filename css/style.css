@@ -691,6 +691,20 @@ label.switch input:checked + .track::after {
 }
 .survey-empty { text-align: center; color: var(--text-dim); padding: 24px 0 !important; }
 
+/* ── Компактные кнопки переноса факт. данных БВР (JSON) ── */
+.modal-actions button.survey-fact-btn {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text-dim);
+}
+.modal-actions button.survey-fact-btn:hover {
+  color: var(--accent-1);
+  border-color: var(--accent-1);
+}
+
 /* ── Заголовок модала промера с кнопкой инфо ── */
 .survey-modal-title {
   display: flex;

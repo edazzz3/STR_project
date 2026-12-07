@@ -1,6 +1,8 @@
 // Модал промера БВР: выбор слоя и стринга, таблица ввода факт. глубины и угла.
 // Сортировка по любому столбцу. Автозапятая. Enter → следующая строка.
-import { loadSurvey, saveSurvey, exportSurveyCsv } from '../surveyStore.js';
+import {
+  loadSurvey, saveSurvey, exportSurveyCsv, exportSurveyJson, importSurveyJson,
+} from '../surveyStore.js';
 import { downloadStrFile } from '../strWriter.js';
 import { createSectionModal } from './section.js';
 
@@ -88,6 +90,22 @@ function formatAllData(data) {
   }
 }
 
+/** Короткое уведомление в модале БВР (своего тоста нет — используем alert). */
+function notify(msg) {
+  try {
+    alert(msg);
+  } catch {
+    // alert может быть заблокирован браузером — молча игнорируем
+  }
+}
+
+/** Имя файла выгрузки: bvr_fact_YYYY-MM-DD.json (локальная дата). */
+function factFileName() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  return `bvr_fact_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
+}
+
 /** Сравнение: пустые всегда в конец (при asc); при desc — в начало. Числа по-числовому. */
 function compareValues(a, b) {
   const aEmpty = a === '' || a == null;
@@ -102,7 +120,7 @@ function compareValues(a, b) {
   return String(a).localeCompare(String(b));
 }
 
-export function createSurveyModal({ state }) {
+export function createSurveyModal({ state, onChanged }) {
   const modal = document.getElementById('surveyModal');
   const infoModal = document.getElementById('surveyInfoModal');
   const selLayer = document.getElementById('surveyLayer');
@@ -113,6 +131,9 @@ export function createSurveyModal({ state }) {
   const btnExport = document.getElementById('surveyExport');
   const btnExportStr = document.getElementById('surveyExportStr');
   const btnSection = document.getElementById('surveySection');
+  const btnFactDownload = document.getElementById('surveyFactDownload');
+  const btnFactUpload = document.getElementById('surveyFactUpload');
+  const fileFact = document.getElementById('surveyFactFile');
   const btnClose = document.getElementById('surveyClose');
   const btnInfo = document.getElementById('surveyInfoBtn');
   const btnInfoClose = document.getElementById('surveyInfoClose');
@@ -431,6 +452,45 @@ export function createSurveyModal({ state }) {
       wells: currentWells,
       data,
     });
+  });
+
+  // ── Перенос факт. данных между устройствами (JSON) ──
+  btnFactDownload.addEventListener('click', () => {
+    // Фиксируем введённые значения, чтобы в файл попали уже отформатированные данные.
+    tbody.querySelectorAll('input').forEach(inp => formatCell(inp));
+    formatAllData(data);
+    persist();
+
+    const blob = new Blob([exportSurveyJson()], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = factFileName();
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  });
+
+  btnFactUpload.addEventListener('click', () => fileFact.click());
+
+  fileFact.addEventListener('change', async () => {
+    const file = fileFact.files && fileFact.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const count = importSurveyJson(text);
+      // Перечитываем данные из хранилища и обновляем таблицу.
+      data = currentFileName ? loadSurvey(currentFileName) : {};
+      renderTable();
+      if (typeof onChanged === 'function') onChanged();
+      notify(`Загружено записей: ${count}`);
+    } catch (err) {
+      notify(`Ошибка загрузки файла: ${err && err.message ? err.message : err}`);
+    } finally {
+      // Сброс, чтобы можно было повторно выбрать тот же файл.
+      fileFact.value = '';
+    }
   });
 
   // ── Справка ──
