@@ -19,6 +19,18 @@ const SNAP_RADIUS_TOUCH = 22;
 const HIT_TOL_MOUSE = 12;
 const HIT_TOL_TOUCH = 22;
 
+// ── Лист А4 для печати (книжная ориентация, 200 DPI) ─────────────────────────
+// 210×297 мм при 200 DPI → 1654×2339 px. Такой размер чётко печатается и
+// безопасен по памяти на мобильных браузерах.
+const A4_W = 1654;
+const A4_H = 2339;
+// Поля рамки: слева больше — под подшивку листа.
+const SHEET_MARGIN = { left: 120, top: 50, right: 50, bottom: 50 };
+// Блок условных обозначений в нижнем левом углу рамки.
+const LEGEND_W = 780;
+const LEGEND_H = 340;
+const LEGEND_GAP = 28;
+
 /** Число из поля .str / таблицы промера. Пустые и «завал»/«не отбур» → null. */
 function num(v) {
   if (v == null || v === '') return null;
@@ -187,6 +199,168 @@ function rayToward(a, target) {
   return d <= Math.PI / 2 ? a : a + Math.PI;
 }
 
+// ── Блок условных обозначений на листе А4 ────────────────────────────────────
+
+/**
+ * Блок «Условные обозначения» в нижнем левом углу листа.
+ * Рисуется в листовых пикселях — без масштабирования области разреза.
+ */
+function drawLegend(g, x, y, w, h) {
+  const PAD = 22;
+  const RED = '#e11d48';
+  const BLUE = '#2563eb';
+  const BLACK = '#000000';
+
+  g.save();
+
+  // Рамка блока.
+  g.strokeStyle = BLACK;
+  g.lineWidth = 2;
+  g.strokeRect(x, y, w, h);
+
+  // Заголовок блока.
+  g.fillStyle = BLACK;
+  g.font = 'bold 34px system-ui, sans-serif';
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+  g.fillText('Условные обозначения', x + PAD, y + PAD + 30);
+
+  // Тонкая линия-разделитель под заголовком.
+  const titleBottom = y + PAD + 30 + 16;
+  g.lineWidth = 1;
+  g.beginPath();
+  g.moveTo(x + PAD, titleBottom);
+  g.lineTo(x + w - PAD, titleBottom);
+  g.stroke();
+
+  // Четыре строки: образец слева, подпись справа.
+  const rowsTop = titleBottom + 12;
+  const rowH = (y + h - PAD - rowsTop) / 4;
+  const sx = x + PAD;        // начало образца
+  const sw = 150;            // длина образца
+  const tx = sx + sw + 34;   // начало подписи
+
+  const rows = [
+    { kind: 'line', color: RED, width: 3, text: 'ПРГР 2027 г.' },
+    { kind: 'line', color: BLACK, width: 3, text: 'Фактическое положение карьера' },
+    { kind: 'well', color: BLUE, width: 7, text: 'Фактическое положение скважины' },
+    { kind: 'well', color: RED, width: 7, text: 'Проектное положение скважины' },
+  ];
+
+  g.font = '28px system-ui, sans-serif';
+  g.textAlign = 'left';
+  g.textBaseline = 'middle';
+
+  rows.forEach((r, i) => {
+    const cy = rowsTop + rowH * (i + 0.5);
+    g.strokeStyle = r.color;
+    g.lineWidth = r.width;
+    g.lineCap = r.kind === 'well' ? 'round' : 'butt';
+
+    if (r.kind === 'line') {
+      // Тонкая горизонтальная линия поверхности.
+      g.beginPath();
+      g.moveTo(sx, cy);
+      g.lineTo(sx + sw, cy);
+      g.stroke();
+    } else {
+      // Наклонный ствол скважины: устье сверху-слева, забой снизу-справа.
+      const x0 = sx + 26, y0 = cy - 22;
+      const x1 = sx + sw - 26, y1 = cy + 22;
+      g.beginPath();
+      g.moveTo(x0, y0);
+      g.lineTo(x1, y1);
+      g.stroke();
+      // Точка устья.
+      g.fillStyle = r.color;
+      g.beginPath();
+      g.arc(x0, y0, 7, 0, Math.PI * 2);
+      g.fill();
+    }
+
+    g.fillStyle = BLACK;
+    g.fillText(r.text, tx, cy);
+  });
+
+  g.restore();
+}
+
+// ── Офлайн-генерация PDF (А4, 1 страница) ────────────────────────────────────
+
+/**
+ * Сборка минимального PDF 1.4 из одного JPEG-изображения страницы.
+ * Без сторонних библиотек: 5 объектов + таблица xref с точными смещениями.
+ */
+function canvasToPdfBlob(canvas) {
+  // JPEG-поток страницы: качество 0.92 — компромисс размера и чёткости линий.
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const bin = atob(base64);
+  const jpeg = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) jpeg[i] = bin.charCodeAt(i);
+
+  const enc = new TextEncoder();
+  const parts = [];
+  const offsets = [];   // байтовые смещения объектов 1..5
+  let size = 0;
+
+  const push = chunk => {
+    const bytes = typeof chunk === 'string' ? enc.encode(chunk) : chunk;
+    parts.push(bytes);
+    size += bytes.length;
+  };
+
+  // Запись объекта: заголовок, необязательный поток, закрытие.
+  const writeObj = (num, dict, stream) => {
+    offsets[num] = size;
+    push(`${num} 0 obj\n${dict}\n`);
+    if (stream) {
+      push('stream\n');
+      push(stream);
+      push('\nendstream\n');
+    }
+    push('endobj\n');
+  };
+
+  push('%PDF-1.4\n');
+
+  writeObj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  writeObj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  writeObj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] ' +
+    '/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>');
+  writeObj(4,
+    `<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} ` +
+    `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>`,
+    jpeg);
+
+  // Контент страницы: изображение растянуто на весь лист А4 (595.28×841.89 pt).
+  const content = 'q 595.28 0 0 841.89 0 0 cm /Im0 Do Q';
+  writeObj(5, `<< /Length ${content.length} >>`, content);
+
+  // Таблица xref: объект 0 — свободный, далее смещения объектов 1..5.
+  const xrefOffset = size;
+  let xref = 'xref\n0 6\n0000000000 65535 f \n';
+  for (let i = 1; i <= 5; i++) {
+    xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  }
+  push(xref);
+  push(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+
+  return new Blob(parts, { type: 'application/pdf' });
+}
+
+/** Скачивание Blob через временную ссылку. */
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // ── Модал ────────────────────────────────────────────────────────────────────
 
 export function createSectionModal({ state }) {
@@ -204,7 +378,11 @@ export function createSectionModal({ state }) {
   const btnParallel = document.getElementById('sectionDimParallel');
   const btnAngle = document.getElementById('sectionDimAngle');
   const btnDelete = document.getElementById('sectionDimDelete');
-  const btnExport = document.getElementById('sectionExportPng');
+  const btnExport = document.getElementById('sectionExport');
+  const exportWrap = document.getElementById('sectionExportWrap');
+  const exportMenu = document.getElementById('sectionExportMenu');
+  const btnExportPng = document.getElementById('sectionExportPng');
+  const btnExportPdf = document.getElementById('sectionExportPdf');
   const btnClose = document.getElementById('sectionClose');
   const backdrop = modal.querySelector('.modal-backdrop');
 
@@ -371,9 +549,10 @@ export function createSectionModal({ state }) {
   // ── Цвета ──
   function themeColors(exportMode) {
     if (exportMode) {
+      // Печать: белый лист, чёрные линии и текст, серая сетка горизонтов.
       return {
         bg: '#ffffff', fact: '#000000', proj: '#e11d48',
-        actual: '#2563eb', text: '#000000', dim: '#475569', grid: '#e2e8f0',
+        actual: '#2563eb', text: '#000000', dim: '#000000', grid: '#c8c8c8',
         // Линейные размеры при экспорте — всегда чёрные.
         dimLine: '#000000',
       };
@@ -1785,25 +1964,244 @@ export function createSectionModal({ state }) {
 
   canvas.addEventListener('dblclick', () => { fitView(); draw(); });
 
-  // ── Экспорт PNG ──
-  btnExport.addEventListener('click', () => {
-    if (!scene) return;
-    const W = canvas.clientWidth, H = canvas.clientHeight;
-    const factor = 2;
+  // ── Экспорт: лист А4 (книжная ориентация) под печать ──
+  /**
+   * Отрисовка листа А4 в offscreen-canvas: рамка, разрез, легенда,
+   * строка «Выполнил». Возвращает готовый canvas 1654×2339.
+   */
+  function renderExportCanvas(author) {
     const out = document.createElement('canvas');
-    out.width = Math.round(W * factor);
-    out.height = Math.round(H * factor);
+    out.width = A4_W;
+    out.height = A4_H;
     const g = out.getContext('2d');
-    renderScene(g, out.width, out.height, { s: cam.s, z: cam.z, scale: cam.scale * factor }, true);
 
-    const name = scene.well.num != null && scene.well.num !== '' ? scene.well.num : 'well';
+    // Лист: чисто белый фон независимо от темы интерфейса.
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, A4_W, A4_H);
+
+    // Чертёжная рамка по периметру (слева — поле под подшивку).
+    const fx = SHEET_MARGIN.left;
+    const fy = SHEET_MARGIN.top;
+    const fw = A4_W - SHEET_MARGIN.left - SHEET_MARGIN.right;
+    const fh = A4_H - SHEET_MARGIN.top - SHEET_MARGIN.bottom;
+    g.strokeStyle = '#000000';
+    g.lineWidth = 2;
+    g.strokeRect(fx, fy, fw, fh);
+
+    // Границы рамки и нижняя полоса подписи.
+    const frameLeft = fx;
+    const frameRight = fx + fw;
+    const frameBottom = fy + fh;
+
+    // Блок легенды поднят на ~3.5 см (280 px) от строки «Выполнил».
+    const legendBottom = frameBottom - 360;
+    const legendY = legendBottom - LEGEND_H;
+
+    // Область разреза — верхняя часть рамки; снизу оставлено место под легенду
+    // и нижнюю полосу подписи исполнителя (20 px зазор над легендой).
+    const areaX = fx;
+    const areaY = fy;
+    const areaW = fw;
+    const areaH = legendY - 20 - fy;
+
+    if (scene) {
+      // Авто-фокус по рабочей зоне скважины: bbox собираем только по ключевым
+      // точкам (устье, забои, пересечения с горизонтом, ручные размеры), чтобы
+      // на листе не оставалось пустоты от общей ширины ±half.
+      const ds = dimStateFor(scene.well);
+      const keyPts = [{ s: 0, z: scene.z0 }];
+
+      // Забой проектной скважины.
+      if (scene.projWell) keyPts.push({ s: scene.projWell.s, z: scene.projWell.z });
+
+      // Забой фактической скважины и её пересечение с горизонтом zFloor.
+      if (scene.factWell) {
+        keyPts.push({ s: scene.factWell.s, z: scene.factWell.z });
+        if (scene.factWellVertex) {
+          keyPts.push({ s: scene.factWellVertex.s, z: scene.factWellVertex.z });
+        }
+      }
+
+      // Точка пересечения линии откоса с горизонтом — только если она рядом с устьем.
+      if (scene.slopeVertex && Math.abs(scene.slopeVertex.s) <= 12) {
+        keyPts.push({ s: scene.slopeVertex.s, z: scene.slopeVertex.z });
+      }
+
+      // Точки всех ручных размеров текущей скважины.
+      for (const d of ds.manual) {
+        if (d.type === 'angle') {
+          if (d.l1) keyPts.push({ s: d.l1.s1, z: d.l1.z1 }, { s: d.l1.s2, z: d.l1.z2 });
+          if (d.l2) keyPts.push({ s: d.l2.s1, z: d.l2.z1 }, { s: d.l2.s2, z: d.l2.z2 });
+          if (d.tapS != null && d.tapZ != null) keyPts.push({ s: d.tapS, z: d.tapZ });
+        } else {
+          keyPts.push({ s: d.s1, z: d.z1 }, { s: d.s2, z: d.z2 });
+        }
+      }
+
+      let minS = Infinity, maxS = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const p of keyPts) {
+        if (!Number.isFinite(p.s) || !Number.isFinite(p.z)) continue;
+        if (p.s < minS) minS = p.s;
+        if (p.s > maxS) maxS = p.s;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+      }
+
+      if (Number.isFinite(minS)) {
+        // Фиксированные поля в метрах: слева под откос и дугу 65°,
+        // справа под линейные размеры у забоя, сверху/снизу под размеры.
+        const boxMinS = minS - 7;
+        const boxMaxS = maxS + 5;
+        const boxMaxZ = maxZ + 3.5;
+        const boxMinZ = minZ - 3.5;
+
+        // K — фиксированное увеличение логического рендера: шрифты, толщины
+        // линий и выносы размеров растут пропорционально.
+        const K = 2.5;
+        const lw = areaW / K;
+        const lh = areaH / K;
+        // Масштаб осей строго 1:1 — вписываем bbox в логическую область.
+        const L = Math.min(
+          lw / Math.max(1e-6, boxMaxS - boxMinS),
+          lh / Math.max(1e-6, boxMaxZ - boxMinZ)
+        );
+
+        const camExp = {
+          s: (boxMinS + boxMaxS) / 2,
+          z: (boxMinZ + boxMaxZ) / 2,
+          scale: L,
+        };
+
+        g.save();
+        // Строгая обрезка разреза по границам области.
+        g.beginPath();
+        g.rect(areaX, areaY, areaW, areaH);
+        g.clip();
+        g.translate(areaX, areaY);
+        g.scale(K, K);
+        // exportMode=true: без подсветки выделения и маркеров привязки,
+        // но с сохранением всех правок размеров пользователя.
+        renderScene(g, lw, lh, camExp, true);
+        g.restore();
+      }
+    }
+
+    // Блок условных обозначений — в нижнем левом углу внутри рамки.
+    drawLegend(g, fx, legendY, LEGEND_W, LEGEND_H);
+
+    // Строка подписи исполнителя в нижней полосе, внутри основной рамки.
+    // Полужирный крупный шрифт, растянутый на всю ширину рамки.
+    const padX = 30;
+    const signY = frameBottom - 30;
+
+    g.save();
+    g.fillStyle = '#000000';
+    g.strokeStyle = '#000000';
+    g.font = '600 34px sans-serif';
+    g.textBaseline = 'alphabetic';
+
+    const signLabel = 'Выполнил: уч. маркшейдер';
+    const authorText = author.trim();
+
+    // Слева — подпись «Выполнил: уч. маркшейдер».
+    g.textAlign = 'left';
+    g.fillText(signLabel, frameLeft + padX, signY);
+    const labelW = g.measureText(signLabel).width;
+
+    // Справа — фамилия И.О. исполнителя (если введена).
+    let authorW = 0;
+    if (authorText) {
+      g.textAlign = 'right';
+      g.fillText(authorText, frameRight - padX, signY);
+      authorW = g.measureText(authorText).width;
+    }
+
+    // Горизонтальная линия для подписи по центру между текстами.
+    const xStart = frameLeft + padX + labelW + 24;
+    const xEnd = authorText
+      ? (frameRight - padX - authorW - 24)
+      : (frameRight - padX);
+    const yLine = signY + 4;
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(xStart, yLine);
+    g.lineTo(xEnd, yLine);
+    g.stroke();
+    g.restore();
+
+    return out;
+  }
+
+  /** Запрос «Фамилия И.О.» с запоминанием последнего значения. null — отмена. */
+  function askAuthor() {
+    const saved = localStorage.getItem('section_export_author') || '';
+    const author = window.prompt('Фамилия И.О. исполнителя:', saved);
+    if (author === null) return null;
+    localStorage.setItem('section_export_author', author.trim());
+    return author;
+  }
+
+  /** Имя файла экспорта: номер скважины или «well». */
+  function exportBaseName() {
+    const n = scene && scene.well ? scene.well.num : null;
+    return n != null && n !== '' ? String(n) : 'well';
+  }
+
+  /** Экспорт листа А4 в PNG. */
+  function exportPng() {
+    if (!scene) return;
+    const author = askAuthor();
+    if (author === null) return;
+    const out = renderExportCanvas(author);
     const a = document.createElement('a');
     a.href = out.toDataURL('image/png');
-    a.download = `section_${name}.png`;
+    a.download = `section_${exportBaseName()}.png`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-  });
+  }
+
+  /** Экспорт листа А4 в PDF (офлайн, без библиотек). */
+  function exportPdf() {
+    if (!scene) return;
+    const author = askAuthor();
+    if (author === null) return;
+    const out = renderExportCanvas(author);
+    downloadBlob(canvasToPdfBlob(out), `razrez_skv_${exportBaseName()}.pdf`);
+  }
+
+  // ── Выпадающее меню выбора формата ──
+  function closeExportMenu() {
+    if (!exportMenu) return;
+    exportMenu.hidden = true;
+    if (btnExport) btnExport.setAttribute('aria-expanded', 'false');
+  }
+
+  function openExportMenu() {
+    if (!exportMenu) return;
+    exportMenu.hidden = false;
+    if (btnExport) btnExport.setAttribute('aria-expanded', 'true');
+  }
+
+  if (btnExport && exportMenu) {
+    btnExport.addEventListener('click', e => {
+      e.stopPropagation();
+      if (exportMenu.hidden) openExportMenu();
+      else closeExportMenu();
+    });
+    // Тап вне меню закрывает его (pointerdown работает и на тачскрине).
+    document.addEventListener('pointerdown', e => {
+      if (exportMenu.hidden) return;
+      if (exportWrap && exportWrap.contains(e.target)) return;
+      closeExportMenu();
+    });
+  }
+  if (btnExportPng) {
+    btnExportPng.addEventListener('click', () => { closeExportMenu(); exportPng(); });
+  }
+  if (btnExportPdf) {
+    btnExportPdf.addEventListener('click', () => { closeExportMenu(); exportPdf(); });
+  }
 
   // ── События UI ──
   selWell.addEventListener('change', () => rebuild(true));
@@ -1826,7 +2224,10 @@ export function createSectionModal({ state }) {
   if (btnAngle) btnAngle.addEventListener('click', () => setDimTool('angle'));
   if (btnDelete) btnDelete.addEventListener('click', deleteSelected);
 
-  function close() { modal.hidden = true; }
+  function close() {
+    closeExportMenu();
+    modal.hidden = true;
+  }
   btnClose.addEventListener('click', close);
   backdrop.addEventListener('click', close);
 

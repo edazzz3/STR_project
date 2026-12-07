@@ -342,7 +342,13 @@
         <button id="sectionDimAngle" class="section-dim-btn" title="Угловой размер">Угловой</button>
         <button id="sectionDimDelete" class="section-dim-btn section-dim-delete" title="Удалить выделенный размер" disabled>Удалить</button>
       </div>
-      <button id="sectionExportPng">Экспорт PNG</button>
+      <div class="section-export" id="sectionExportWrap">
+        <button id="sectionExport" type="button" aria-haspopup="true" aria-expanded="false">Экспорт</button>
+        <div class="section-export-menu" id="sectionExportMenu" hidden>
+          <button id="sectionExportPng" type="button">PNG (А4)</button>
+          <button id="sectionExportPdf" type="button">PDF (А4)</button>
+        </div>
+      </div>
     </div>
     <div class="section-canvas-wrap">
       <canvas id="sectionCanvas"></canvas>
