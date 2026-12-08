@@ -105,8 +105,6 @@
 
     <button id="surveyBtn" class="badge-text" title="Промер БВР">БВР</button>
 
-    <button id="planExportBtn" class="badge-text plan-export-btn" title="Экспорт плана БВР">Экспорт плана</button>
-
     <button id="georef" class="btn-pdf" title="Привязать PDF">
       <span class="corner corner-tl"></span>
       <span class="corner corner-tr"></span>
@@ -302,15 +300,30 @@
         <tbody id="surveyTbody"></tbody>
       </table>
     </div>
-    <div class="modal-actions">
-      <button id="surveyExport">Экспорт CSV</button>
-      <button id="surveyExportStr">Экспорт .str</button>
-      <button id="surveySection">Разрез</button>
-      <button id="surveyFactDownload" class="survey-fact-btn" type="button"
-              title="Скачать введённые фактические данные в JSON">Скачать факт</button>
-      <button id="surveyFactUpload" class="survey-fact-btn" type="button"
-              title="Загрузить фактические данные из JSON">Загрузить факт</button>
-      <input id="surveyFactFile" type="file" accept=".json,application/json" hidden>
+    <div class="modal-actions survey-actions">
+      <!-- Импорт: выпадающее меню вверх -->
+      <div class="survey-menu">
+        <button id="surveyImportBtn" type="button" aria-haspopup="true" aria-expanded="false"
+                title="Импорт фактических данных">Импорт</button>
+        <div class="survey-menu-list" id="surveyImportMenu" hidden>
+          <button id="surveyImportCsv" type="button" title="Загрузить фактические данные из CSV">CSV</button>
+        </div>
+      </div>
+
+      <!-- Экспорт: выпадающее меню вверх -->
+      <div class="survey-menu">
+        <button id="surveyExportBtn" type="button" aria-haspopup="true" aria-expanded="false"
+                title="Экспорт данных промера">Экспорт</button>
+        <div class="survey-menu-list" id="surveyExportMenu" hidden>
+          <button id="surveyExportCsv" type="button" title="Скачать все введённые фактические данные в CSV">CSV</button>
+          <button id="surveyExportStr" type="button" title="Сформировать .str с фактическими данными">.str</button>
+        </div>
+      </div>
+
+      <button id="surveySection" type="button">Разрез</button>
+      <button id="surveyPlan" type="button" title="Экспорт плана БВР на лист А4">План</button>
+
+      <input id="surveyFactFile" type="file" accept=".csv,text/csv,text/plain" hidden>
       <div class="modal-actions-right">
         <button id="surveyClose">Закрыть</button>
       </div>

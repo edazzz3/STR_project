@@ -76,10 +76,16 @@ const streamsModal = createStreamsModal({
 
 const pdfPagesModal = createPdfPagesModal();
 
-const surveyModal = createSurveyModal({ state });
-
 // Экспорт плана БВР на лист А4 (PNG / PDF).
 const planExport = createPlanExport({ state, r2, onInfo: setInfo });
+
+// onChanged — после импорта факт. данных из CSV перерисовываем 2D-план (факт. стволы).
+// onOpenPlan — кнопка «План» в окне БВР открывает тот же модал экспорта плана.
+const surveyModal = createSurveyModal({
+  state,
+  onChanged: () => redraw(false),
+  onOpenPlan: () => planExport.open(),
+});
 
 const georefUI = createGeorefModal({
   onApply: (layer, T, rms, count) => {
@@ -226,7 +232,6 @@ $('fit').addEventListener('click', () => redraw(true));
 $('streamsBtn').addEventListener('click', () => streamsModal.open());
 $('fieldsBtn').addEventListener('click', () => fieldsModal.open());
 $('surveyBtn').addEventListener('click', () => surveyModal.open());
-$('planExportBtn').addEventListener('click', () => planExport.open());
 
 // ---------- ИЗМЕРЕНИЕ ----------
 $('measureBtn').addEventListener('click', async () => {

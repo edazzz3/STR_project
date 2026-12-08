@@ -19,6 +19,7 @@ const K = 2.2;
 // Нижняя полоса листа: под строку «Выполнил» и блок легенды.
 const SIGN_BAND = 95;     // план обрезается на frameBottom − 95
 const LEGEND_GAP = 110;   // нижний край легенды — frameBottom − 110
+const LEGEND_H = 44 + 50 + 3 * 44;   // высота блока «Условные обозначения»
 
 const BLACK = '#000000';
 const WHITE = '#ffffff';
@@ -107,31 +108,87 @@ function surveyWellKey(p, idx) {
 }
 
 /**
+ * Текст факт. глубины для подписи на плане.
+ * Число (в т.ч. с запятой) → «8.0»; непустой текст («завал», «не отбур») →
+ * выводится как есть; пусто → null (подпись не рисуется).
+ */
+function factDepthText(raw) {
+  const rawStr = raw == null ? '' : String(raw).trim();
+  if (rawStr === '') return null;
+  const n = +rawStr.replace(',', '.');
+  return Number.isFinite(n) ? n.toFixed(1) : rawStr;
+}
+
+/**
  * Факт. глубина и факт. угол скважины — строго из модуля БВР (surveyStore).
  * Проектные поля .str (D10 — угол наклона, D23 — факт. глубина) НЕ используются:
  * если маркшейдер не ввёл значение в промере, оно остаётся пустым (null).
+ * Глубина возвращается уже готовым текстом: числовые статусы вроде «завал»
+ * не должны теряться при приведении к числу.
  */
 function factValues(L, g, p, idx) {
   const strings = surveyFor(L.name);
   const vals = (strings[String(g.id)] || {})[surveyWellKey(p, idx)] || {};
-  return { depth: num(vals.depth), angle: num(vals.angle) };
+  return { depthText: factDepthText(vals.depth), angle: num(vals.angle) };
 }
 
 // ── Габарит блока и камера ───────────────────────────────────────────────────
 
-/**
- * Bounding box по всем видимым объектам (скважины, стволы, PDF-подложка)
- * с отступом 10% по краям, чтобы подписи не упирались в рамку.
- */
-function collectBounds() {
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  const add = (x, y) => {
+/** Накопитель габарита: add(x, y) расширяет прямоугольник. */
+function makeBox() {
+  const box = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+  box.add = (x, y) => {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
+    if (x < box.minX) box.minX = x;
+    if (x > box.maxX) box.maxX = x;
+    if (y < box.minY) box.minY = y;
+    if (y > box.maxY) box.maxY = y;
   };
+  box.valid = () => Number.isFinite(box.minX) && Number.isFinite(box.minY);
+  return box;
+}
+
+/**
+ * Габарит строго по видимым скважинам: устья и забои (траектории стволов).
+ * Отбор точек — тот же, что в drawWellLabels: видимые .str/.txt слои,
+ * не скрытые стринги, точки со стволом `drill`. Контуры карьера, бровки,
+ * .dtm и PDF-подложки в габарит НЕ входят.
+ *
+ * Отступ: 12% от размера блока, но не меньше 8 м — чтобы даже 1–2 скважины
+ * или узкий ряд не обрезались по краям и подписи влезали в кадр.
+ */
+function collectWellBounds() {
+  const box = makeBox();
+  let found = false;
+
+  for (const L of visibleDataLayers()) {
+    for (const gr of L.groups) {
+      if (isStreamHidden(gr, L)) continue;
+      for (const i of gr.idx) {
+        const p = L.pts[i];
+        if (!p || !p.drill) continue;
+        found = true;
+        box.add(p.x, p.y);
+        if (p.drill.end) box.add(p.drill.end.x, p.drill.end.y);
+      }
+    }
+  }
+
+  if (!found || !box.valid()) return null;
+
+  const pad = Math.max(Math.max(box.maxX - box.minX, box.maxY - box.minY) * 0.12, 8);
+  return {
+    minX: box.minX - pad, maxX: box.maxX + pad,
+    minY: box.minY - pad, maxY: box.maxY + pad,
+  };
+}
+
+/**
+ * Резервный габарит по всем видимым объектам (скважины, контуры, PDF-подложка)
+ * с отступом 10% по краям. Используется, только если скважин нет вовсе.
+ */
+function collectAllBounds() {
+  const box = makeBox();
 
   for (const L of visibleDataLayers()) {
     for (const gr of L.groups) {
@@ -139,40 +196,59 @@ function collectBounds() {
       for (const i of gr.idx) {
         const p = L.pts[i];
         if (!p) continue;
-        add(p.x, p.y);
-        if (p.drill && p.drill.end) add(p.drill.end.x, p.drill.end.y);
+        box.add(p.x, p.y);
+        if (p.drill && p.drill.end) box.add(p.drill.end.x, p.drill.end.y);
       }
     }
   }
 
-  // Видимая PDF-подложка тоже входит в габарит блока.
+  // Видимая PDF-подложка тоже входит в резервный габарит.
   for (const L of visiblePdfLayers()) {
     const T = L.affine;
     for (const [u, v] of [[0, 0], [L.width, 0], [0, L.height], [L.width, L.height]]) {
-      add(T.a * u + T.b * v + T.e, T.c * u + T.d * v + T.f);
+      box.add(T.a * u + T.b * v + T.e, T.c * u + T.d * v + T.f);
     }
   }
 
-  if (!Number.isFinite(minX)) return null;
+  if (!box.valid()) return null;
 
-  const padX = (maxX - minX) * 0.1 || 10;
-  const padY = (maxY - minY) * 0.1 || 10;
+  const padX = (box.maxX - box.minX) * 0.1 || 10;
+  const padY = (box.maxY - box.minY) * 0.1 || 10;
   return {
-    minX: minX - padX, maxX: maxX + padX,
-    minY: minY - padY, maxY: maxY + padY,
+    minX: box.minX - padX, maxX: box.maxX + padX,
+    minY: box.minY - padY, maxY: box.maxY + padY,
   };
 }
 
-/** Камера «Весь блок»: вписываем габарит в логическую область с пропорциями 1:1. */
+/**
+ * Камера «Весь блок»: вписываем габарит скважин в логическую область 1:1.
+ * Снизу добавляем запас под блок «Условные обозначения», который перекрывает
+ * нижнюю полосу плана, — иначе крайние нижние скважины уйдут под рамку.
+ */
 function blockCamera(area) {
-  const b = collectBounds();
+  const b = collectWellBounds() || collectAllBounds();
   if (!b) return null;
+
   const lw = area.w / K;
   const lh = area.h / K;
-  const rangeX = Math.max(1e-6, b.maxX - b.minX);
-  const rangeY = Math.max(1e-6, b.maxY - b.minY);
-  const s = Math.min(lw / rangeX, lh / rangeY);
-  return { cx: (b.minX + b.maxX) / 2, cy: (b.minY + b.maxY) / 2, s };
+
+  // Перекрытие плана легендой в листовых пикселях → в логических.
+  // План обрезан на frameBottom − SIGN_BAND, верх легенды — frameBottom − LEGEND_GAP − LEGEND_H.
+  const overlapSheet = Math.max(0, LEGEND_GAP + LEGEND_H - SIGN_BAND);
+  const overlapLogical = Math.min(lh * 0.35, overlapSheet / K);
+
+  // Запас снизу зависит от масштаба, а масштаб — от запаса: две итерации
+  // дают устойчивое решение (сходится быстро, т.к. поправка мала).
+  let minY = b.minY;
+  let s = 1;
+  for (let k = 0; k < 2; k++) {
+    const rangeX = Math.max(1e-6, b.maxX - b.minX);
+    const rangeY = Math.max(1e-6, b.maxY - minY);
+    s = Math.min(lw / rangeX, lh / rangeY);
+    minY = b.minY - overlapLogical / Math.max(1e-6, s);
+  }
+
+  return { cx: (b.minX + b.maxX) / 2, cy: (minY + b.maxY) / 2, s };
 }
 
 /** Камера «Текущий вид»: центр и охват берём с экрана плана (2D). */
@@ -292,13 +368,14 @@ function drawDataLayer(g, L, X, Y) {
  * маркшейдер не ввёл их, соответствующие подписи не рисуются вовсе.
  *
  * @param bx,by — экранные координаты забоя (null, если ствола нет)
- * @param fact  — { depth, angle } фактические значения (null-поля допустимы)
+ * @param fact  — { depthText, angle } фактические значения (null-поля допустимы);
+ *                depthText — уже готовый текст: число «8.0» либо статус «завал».
  */
 function drawWellLabel(g, p, sx, sy, bx, by, fact) {
   const d = p.d || [];
   const numText = d[2] != null && d[2] !== '' ? String(d[2]) : '';
   const proj = num(d[3]);    // D4 — проектная глубина
-  const fd = fact ? fact.depth : null;
+  const fd = fact ? fact.depthText : null;
   const fa = fact ? fact.angle : null;
 
   if (!numText && proj == null && fd == null && fa == null) return;
@@ -369,7 +446,8 @@ function drawWellLabel(g, p, sx, sy, bx, by, fact) {
     g.textBaseline = 'middle';
     g.textAlign = 'left';
 
-    const factText = fd != null ? fd.toFixed(1) : '';
+    // fd — уже отформатированный текст (число или статус «завал»/«не отбур»).
+    const factText = fd != null ? fd : '';
     const angleText = fa != null ? `${fa.toFixed(0)}°` : '';
     const wDepth = fd != null ? g.measureText(factText).width : 0;
     const wSpace = (fd != null && fa != null) ? g.measureText(' ').width : 0;
@@ -595,9 +673,8 @@ function renderSheet({ orientation, areaMode, author }) {
   // Легенда в левом нижнем углу, нижний край — frameBottom − 110.
   // Всегда ровно три строки (проект / факт глубина / факт угол).
   const legendW = Math.min(780, frameW - 40);
-  const legendH = 44 + 50 + 3 * 44;
   const legendBottom = frameBottom - LEGEND_GAP;
-  drawLegend(g, frameLeft, legendBottom - legendH, legendW, legendH);
+  drawLegend(g, frameLeft, legendBottom - LEGEND_H, legendW, LEGEND_H);
 
   // Строка «Выполнил».
   drawSignature(g, frameLeft, frameRight, frameBottom, author);

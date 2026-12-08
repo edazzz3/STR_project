@@ -482,6 +482,9 @@ label.switch input:checked + .track::after {
 /* Info-модал поверх окна БВР */
 #surveyInfoModal { z-index: 30; }
 
+/* Экспорт плана — поверх окна БВР (открывается из его футера) */
+#planExportModal { z-index: 35; }
+
 .modal-backdrop {
   position: absolute; inset: 0;
   background: rgba(15, 23, 42, 0.55);
@@ -691,18 +694,45 @@ label.switch input:checked + .track::after {
 }
 .survey-empty { text-align: center; color: var(--text-dim); padding: 24px 0 !important; }
 
-/* ── Компактные кнопки переноса факт. данных БВР (JSON) ── */
-.modal-actions button.survey-fact-btn {
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.2;
-  color: var(--text-dim);
+/* ── Футер окна БВР: «Импорт» / «Экспорт» с меню вверх ── */
+.survey-actions { flex-wrap: wrap; }
+.survey-actions > button,
+.survey-actions .survey-menu > button { padding: 0 12px; }
+
+.survey-menu { position: relative; display: flex; }
+
+/* Меню раскрывается вверх, чтобы не обрезаться снизу экрана. */
+.survey-menu-list {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 130px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
 }
-.modal-actions button.survey-fact-btn:hover {
-  color: var(--accent-1);
-  border-color: var(--accent-1);
+.survey-menu-list[hidden] { display: none; }
+.modal-actions .survey-menu-list button {
+  width: 100%;
+  min-height: 40px;      /* крупная зона тапа на мобильном */
+  padding: 0 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.modal-actions .survey-menu-list button:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 
 /* ── Заголовок модала промера с кнопкой инфо ── */
@@ -1058,7 +1088,6 @@ button[hidden] { display: none !important; }
   .chk-icon-stack svg { width: 18px; height: 13px; }
 
   .badge-text { padding: 0 7px; font-size: 10px; letter-spacing: 0; }
-  .plan-export-btn { padding: 0 7px; font-size: 10px; letter-spacing: 0; }
 
   .btn-pdf { padding: 0 8px; font-size: 10px; letter-spacing: 0; }
   .btn-pdf .corner { width: 4px; height: 4px; }
@@ -1112,7 +1141,6 @@ button[hidden] { display: none !important; }
   .icon-btn svg, .chk-icon svg { width: 14px; height: 14px; }
   .chk-icon-stack svg { width: 16px; height: 11px; }
   .badge-text { padding: 0 6px; font-size: 9px; }
-  .plan-export-btn { padding: 0 6px; font-size: 9px; }
   .btn-pdf { padding: 0 6px; font-size: 9px; }
   label.switch .track { width: 40px; height: 20px; }
   label.switch .track::after { width: 14px; height: 14px; }

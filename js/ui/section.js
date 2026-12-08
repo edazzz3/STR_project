@@ -7,11 +7,12 @@
 const DEG = Math.PI / 180;
 
 // Радиусы дуг углов (px): откос — самый большой, проектная скважина — средний,
-// фактическая — меньше. Зазор между проектной и фактической дугами ≥28 px:
-// подпись фактического угла по центру дуги не должна задевать проектную дугу.
-const SLOPE_RADIUS = 92;
-const PROJ_WELL_RADIUS = 66;
-const FACT_WELL_RADIUS = 38;
+// фактическая — меньше. Базовый шаг между дугами: проект ≥ факт + 38 px,
+// откос ≥ проект + 42 px — чтобы подписи градусов и стрелки не накладывались
+// при близком расположении забоев и откоса.
+const SLOPE_RADIUS = 122;
+const PROJ_WELL_RADIUS = 80;
+const FACT_WELL_RADIUS = 42;
 
 // Радиусы захвата: на тачскрине крупнее, чтобы попадать пальцем.
 const SNAP_RADIUS_MOUSE = 12;
@@ -123,13 +124,16 @@ function lineAtZ(s1, z1, s2, z2, zFloor) {
 }
 
 /**
- * Точка пересечения оси скважины с горизонтом zFloor.
- * Если скважина не доходит до горизонта — луч математически продолжается вниз.
+ * Точка пересечения оси скважины с подошвой zFloor.
+ * Луч скважины всегда направлен вверх — от подошвы к устью (dz > 0).
+ * Если скважина не доходит до подошвы — луч математически продолжается вниз.
  */
 function wellFloorVertex(well, z0, zFloor) {
   if (!well || zFloor == null) return null;
+  // Подошва выше устья — угла у подошвы нет.
+  if (z0 <= zFloor + 1e-6) return null;
   const hit = lineAtZ(0, z0, well.s, well.z, zFloor);
-  if (!hit || hit.t <= 0) return null;
+  if (!hit) return null;
   return { s: hit.s, z: zFloor, target: { s: 0, z: z0 }, angle: well.angle };
 }
 
@@ -405,7 +409,8 @@ export function createSectionModal({ state }) {
   let lastPointerType = 'mouse';  // тип последнего указателя (mouse/touch/pen)
 
   // ── Данные ──
-  function findDtm(id) {
+  /** Слой-поверхность по id: только .dtm (триангуляция). */
+  function findSurfaceLayer(id) {
     if (!id) return null;
     return state.layers.find(L => L.id === id && L.kind === 'dtm') || null;
   }
@@ -452,21 +457,110 @@ export function createSectionModal({ state }) {
     return st;
   }
 
-  /** Ближайший к скважине наклонный сегмент → угол откоса; горизонтальный → горизонт. */
-  function analyzeProjectSurface(segs) {
-    let slope = null, horizon = null;
+  // Подошва уступа ищется строго ниже устья: минимальный перепад от устья, м.
+  const FLOOR_MIN_DROP = 2;
+  // Допуск по высоте относительно забоя проектной скважины, м.
+  const FLOOR_TOL = 4;
+
+  /**
+   * Разбор проектного профиля в плоскости разреза.
+   * Горизонтальные участки → подошва уступа (zFloor), наклонные → откос.
+   * Подошва выбирается строго ниже устья и ближайшая по высоте к забою
+   * проектной скважины, чтобы дуги углов всегда стояли на нижней подошве,
+   * а не на верхней площадке на уровне устья.
+   * sProj — горизонтальная координата забоя проектной скважины: по ней
+   * выбирается откос, ближайший к скважине.
+   */
+  function analyzeProjectSurface(segs, zCollar, zProj, sProj) {
+    const horiz = [], slopes = [];
     for (const s of segs) {
       const ds = Math.abs(s.s2 - s.s1);
       const dz = Math.abs(s.z2 - s.z1);
       const dist = Math.abs((s.s1 + s.s2) / 2);
       if (ds > 0.5 && dz > 0.5) {
-        const angle = Math.atan2(dz, ds) / DEG;
-        if (!slope || dist < slope.dist) slope = { seg: s, angle, dist };
+        slopes.push({ seg: s, angle: Math.atan2(dz, ds) / DEG, dist });
       } else if (ds > 0.5 && dz <= 0.5) {
-        if (!horizon || dist < horizon.dist) horizon = { seg: s, z: (s.z1 + s.z2) / 2, dist };
+        horiz.push({ seg: s, z: (s.z1 + s.z2) / 2, dist });
       }
     }
-    return { slope, horizon };
+
+    // 1. Подошва: только площадки ниже устья — верхняя площадка на уровне
+    //    устья подошвой уступа не является и отбрасывается.
+    const below = horiz.filter(h => h.z < zCollar - FLOOR_MIN_DROP);
+    let horizon = null;
+    if (zProj != null) {
+      // Ближайшая по высоте к забою проектной скважины площадка в рабочей зоне.
+      for (const h of below) {
+        const dz = Math.abs(h.z - zProj);
+        if (dz > FLOOR_TOL) continue;
+        if (!horizon || dz < horizon.dz || (dz === horizon.dz && h.dist < horizon.dist)) {
+          horizon = { seg: h.seg, z: h.z, dist: h.dist, dz };
+        }
+      }
+    } else if (below.length) {
+      // Забоя нет — берём ближайшую площадку под устьем.
+      horizon = below.reduce((a, b) => (b.z > a.z ? b : a));
+    }
+
+    // 2. Откос рабочего уступа: наклонный участок, который целиком лежит
+    //    в пределах высоты уступа [zFloor, zCollar] и не уходит вниз ниже
+    //    подошвы (иначе это откос следующего нижнего уступа).
+    const zFloor = horizon ? horizon.z : zProj;
+    // Крутизна откоса рабочего уступа: 35°…88°.
+    const SLOPE_MIN_ANGLE = 35;
+    const SLOPE_MAX_ANGLE = 88;
+
+    // Опорная координата скважины на уровне подошвы: пересечение оси
+    // проектной скважины с zFloor (для вертикальной скважины — устье s = 0).
+    let sRef = 0;
+    if (sProj != null) {
+      const axisHit = (zProj != null && zFloor != null)
+        ? lineAtZ(0, zCollar, sProj, zProj, zFloor)
+        : null;
+      sRef = axisHit ? axisHit.s : sProj;
+    }
+
+    /** Горизонтальная координата откоса на уровне подошвы (или середина). */
+    const slopeSAtFloor = s => {
+      const hit = zFloor != null
+        ? lineAtZ(s.seg.s1, s.seg.z1, s.seg.s2, s.seg.z2, zFloor)
+        : null;
+      return hit ? hit.s : (s.seg.s1 + s.seg.s2) / 2;
+    };
+
+    let slope = null;
+    if (zFloor != null) {
+      let best = null;
+      for (const s of slopes) {
+        const zLo = Math.min(s.seg.z1, s.seg.z2);
+        const zHi = Math.max(s.seg.z1, s.seg.z2);
+        // Оба конца не ниже подошвы, верх заметно выше неё и не выше устья:
+        // сегмент должен пересекать интервал высот [zFloor + 0.5, zCollar].
+        if (zLo < zFloor - 0.5) continue;
+        if (zHi < zFloor + 0.5) continue;
+        if (zLo > zCollar + 0.5) continue;
+        if (s.angle < SLOPE_MIN_ANGLE || s.angle > SLOPE_MAX_ANGLE) continue;
+        // Из нескольких откосов берём ближайший к скважине по горизонтали.
+        const dWell = Math.abs(slopeSAtFloor(s) - sRef);
+        if (!best || dWell < best.dWell) best = { ...s, dWell };
+      }
+      slope = best;
+    }
+    if (!slope) {
+      // Фолбэк: ближайший к скважине наклонный участок в пределах уступа
+      // (без ограничения крутизны) — только чтобы размер не пропадал.
+      for (const s of slopes) {
+        const zLo = Math.min(s.seg.z1, s.seg.z2);
+        // Откос верхней площадки на уровне устья — не наш случай.
+        if (zLo >= zCollar - FLOOR_MIN_DROP) continue;
+        // Уходящий ниже подошвы откос следующего уступа игнорируем.
+        if (zFloor != null && zLo < zFloor - 0.5) continue;
+        const dWell = Math.abs(slopeSAtFloor(s) - sRef);
+        if (!slope || dWell < slope.dWell) slope = { ...s, dWell };
+      }
+    }
+
+    return { slope, horizon, zFloor };
   }
 
   function buildScene() {
@@ -483,8 +577,8 @@ export function createSectionModal({ state }) {
     const ox = p.x, oy = p.y, z0 = p.z;
     const dir = az != null ? planeDir(az) : { dx: 0, dy: 1 };
 
-    const factLayer = findDtm(selFact.value);
-    const projLayer = findDtm(selProj.value);
+    const factLayer = findSurfaceLayer(selFact.value);
+    const projLayer = findSurfaceLayer(selProj.value);
 
     const factSegs = collectSegments(factLayer, ox, oy, dir.dx, dir.dy, sMin, sMax);
     const projSegs = collectSegments(projLayer, ox, oy, dir.dx, dir.dy, sMin, sMax);
@@ -518,18 +612,27 @@ export function createSectionModal({ state }) {
       }
     }
 
-    const projDims = analyzeProjectSurface(projSegs);
-    const zFloor = projDims.horizon ? projDims.horizon.z : null;
+    const projDims = analyzeProjectSurface(
+      projSegs, z0, projWell ? projWell.z : null, projWell ? projWell.s : null);
+    const zFloor = projDims.zFloor;
 
-    // Вершина угла откоса — пересечение наклонного сегмента с горизонтом zFloor.
+    // Вершина угла откоса — пересечение наклонного сегмента с подошвой zFloor.
     let slopeVertex = null;
     if (zFloor != null && projDims.slope) {
       const sg = projDims.slope.seg;
       const hit = lineAtZ(sg.s1, sg.z1, sg.s2, sg.z2, zFloor);
       if (hit) {
-        // Направление вдоль откоса вверх — к более высокой точке сегмента.
-        const up = sg.z2 >= sg.z1 ? { s: sg.s2, z: sg.z2 } : { s: sg.s1, z: sg.z1 };
-        slopeVertex = { s: hit.s, z: zFloor, target: up, angle: projDims.slope.angle };
+        // Луч вдоль откоса всегда вверх от подошвы (dz > 0).
+        let ds = sg.s2 - sg.s1;
+        let dz = sg.z2 - sg.z1;
+        if (dz < 0) { ds = -ds; dz = -dz; }
+        if (dz > 1e-9) {
+          slopeVertex = {
+            s: hit.s, z: zFloor,
+            target: { s: hit.s + ds, z: zFloor + dz },
+            angle: projDims.slope.angle,
+          };
+        }
       }
     }
 
@@ -661,33 +764,58 @@ export function createSectionModal({ state }) {
     }
   }
 
-  /** Фолбэк: угол наклона скважины от горизонтали у устья. */
-  function drawWellAngle(g, cx, cy, well, color, radius, bg, id) {
-    if (!well) return null;
-    const ang = well.angle * DEG;
+  /**
+   * Геометрия дуги углового размера: кратчайший путь между горизонтальным
+   * опорным лучом aHor и лучом линии aLine, а также экранная позиция подписи
+   * (середина дуги, смещённая наружу). Используется и для отрисовки, и для
+   * предварительного расчёта зазоров между подписями соседних дуг.
+   */
+  function arcGeom(vx, vy, radius, aHor, aLine) {
+    let delta = normAngle(aLine - aHor);
+    // Кратчайший путь: тупой угол не рисуем — берём горизонталь с другой стороны.
+    if (Math.abs(delta) > Math.PI / 2) {
+      aHor += Math.PI;
+      delta = normAngle(aLine - aHor);
+    }
+    const aEnd = aHor + delta;
+    const ccw = delta < 0;
+    const sgn = delta >= 0 ? 1 : -1;
+    const mid = aHor + delta / 2;
+    const lr = radius + 7;
+    return {
+      aHor, aEnd, ccw, sgn, mid,
+      lx: vx + Math.cos(mid) * lr,
+      ly: vy + Math.sin(mid) * lr,
+    };
+  }
+
+  /**
+   * Дуга углового размера по кратчайшему пути между горизонтальным опорным
+   * лучом aHor и лучом линии aLine. Раствор дуги всегда <= 90°: если угол
+   * получился тупым, горизонтальный луч автоматически разворачивается в
+   * противоположную сторону (влево/вправо). Стрелки — по касательным,
+   * подпись — посередине дуги снаружи.
+   */
+  function drawArcDim(g, vx, vy, radius, aHor, aLine, color, label, bg, id) {
+    const geom = arcGeom(vx, vy, radius, aHor, aLine);
+    const { aEnd, ccw, sgn, mid, lx, ly } = geom;
+
     g.strokeStyle = color;
     g.lineWidth = 1.5;
     g.beginPath();
-    g.arc(cx, cy, radius, 0, ang, false);
+    g.arc(vx, vy, radius, geom.aHor, aEnd, ccw);
     g.stroke();
 
-    // Залитые стрелки на концах дуги, остриё по касательной.
-    drawArrow(g, cx + Math.cos(0) * radius, cy + Math.sin(0) * radius,
-      Math.atan2(-Math.cos(0), Math.sin(0)), color);
-    drawArrow(g, cx + Math.cos(ang) * radius, cy + Math.sin(ang) * radius,
-      Math.atan2(Math.cos(ang), -Math.sin(ang)), color);
+    // Залитые стрелки на концах дуги, остриё строго по касательной.
+    drawArrow(g, vx + Math.cos(geom.aHor) * radius, vy + Math.sin(geom.aHor) * radius,
+      geom.aHor - sgn * Math.PI / 2, color);
+    drawArrow(g, vx + Math.cos(aEnd) * radius, vy + Math.sin(aEnd) * radius,
+      aEnd + sgn * Math.PI / 2, color);
 
     // Подпись строго посередине дуги, снаружи, повёрнутая по касательной.
-    const mid = ang / 2;
-    const lr = radius + 7;
-    const lx = cx + Math.cos(mid) * lr;
-    const ly = cy + Math.sin(mid) * lr;
-    const label = `${well.angle.toFixed(0)}°`;
     g.save();
     g.translate(lx, ly);
-    let rot = mid + Math.PI / 2;
-    while (rot > Math.PI) rot -= Math.PI * 2;
-    while (rot <= -Math.PI) rot += Math.PI * 2;
+    let rot = normAngle(mid + Math.PI / 2);
     // Не вверх ногами: если угол вне (-90°, +90°], добавляем 180°.
     if (rot > Math.PI / 2 || rot <= -Math.PI / 2) rot += Math.PI;
     g.rotate(rot);
@@ -703,85 +831,75 @@ export function createSectionModal({ state }) {
       g.fillStyle = bg;
       g.fillRect(-tw / 2 - 2, -asc - 1, tw + 4, asc + desc + 2);
     }
+    // Белая обводка под цифрами градусов — чтобы они не сливались с линиями.
+    g.strokeStyle = '#ffffff';
+    g.lineWidth = 3;
+    g.lineJoin = 'round';
+    g.strokeText(label, 0, 0);
     g.fillStyle = color;
     g.fillText(label, 0, 0);
     g.restore();
 
     return {
       kind: 'arc', id: id || null,
-      cx, cy, r: radius, a0: 0, a1: ang, ccw: false,
+      cx: vx, cy: vy, r: radius, a0: geom.aHor, a1: aEnd, ccw,
       label: { x: lx - tw / 2, y: ly - 8, w: tw, h: 16 },
     };
+  }
+
+  /** Фолбэк: угол наклона скважины от горизонтали у устья (нет подошвы zFloor). */
+  function drawWellAngle(g, cx, cy, well, color, radius, bg, id) {
+    if (!well) return null;
+    // Раствор дуги ограничен 90° — больше угол наклона скважины не бывает.
+    const ang = Math.min(Math.abs(well.angle), 90) * DEG;
+    // Луч скважины идёт вниз от устья: вправо при s > 0, влево при s < 0.
+    const dir = well.s >= 0 ? 1 : -1;
+    const aHor = dir > 0 ? 0 : Math.PI;
+    const aLine = aHor + dir * ang;
+    return drawArcDim(g, cx, cy, radius, aHor, aLine, color,
+      `${well.angle.toFixed(0)}°`, bg, id);
   }
 
   /**
-   * Дуга угла от левого луча горизонтали (z = zFloor) вверх до целевой линии.
-   * v = { s, z, target:{s,z}, angle } — вершина на горизонте и направление луча.
+   * Экранная вершина и направление луча линии для углового размера у подошвы.
+   * Луч линии всегда берётся вверх от подошвы (dz > 0).
+   * Возвращает { vx, vy, aLine } или null для горизонтальной линии.
+   */
+  function angleArcRay(X, Y, v) {
+    const vx = X(v.s), vy = Y(v.z);
+    // Направление вдоль линии — строго вверх от подошвы к устью.
+    let ds = v.target.s - v.s;
+    let dz = v.target.z - v.z;
+    if (dz < 0) { ds = -ds; dz = -dz; }
+    if (dz < 1e-9) return null;   // горизонтальная линия — угла нет
+    const tx = X(v.s + ds), ty = Y(v.z + dz);
+    return { vx, vy, aLine: Math.atan2(ty - vy, tx - vx) };
+  }
+
+  /**
+   * Дуга угла между горизонталью z = zFloor и линией (откос или скважина).
+   * v = { s, z, target:{s,z}, angle } — вершина на подошве и направление луча.
+   * Луч линии всегда берётся вверх от подошвы (dz > 0), горизонтальный опорный
+   * луч выбирается автоматически по остроте угла (см. drawArcDim).
    * opts.bg — цвет подложки под текстом (чтобы линии не перечёркивали цифры).
    */
   function drawAngleArc(g, X, Y, v, radius, color, label, opts = {}) {
-    const vx = X(v.s), vy = Y(v.z);
-    const tx = X(v.target.s), ty = Y(v.target.z);
-    let a = Math.atan2(ty - vy, tx - vx);
-    // Нормализуем в [PI, 2PI]: дуга всегда идёт от левого луча вверх.
-    if (a < Math.PI) a += Math.PI * 2;
-
-    const s0 = Math.PI, s1 = a;
-    g.strokeStyle = color;
-    g.lineWidth = 1.5;
-    g.beginPath();
-    g.arc(vx, vy, radius, s0, s1, false);
-    g.stroke();
-
-    // Залитые стрелки на концах дуги, остриё строго по касательной к дуге.
-    drawArrow(g, vx + Math.cos(s0) * radius, vy + Math.sin(s0) * radius,
-      Math.atan2(-Math.cos(s0), Math.sin(s0)), color);
-    drawArrow(g, vx + Math.cos(s1) * radius, vy + Math.sin(s1) * radius,
-      Math.atan2(Math.cos(s1), -Math.sin(s1)), color);
-
-    // Подпись строго посередине дуги, снаружи, повёрнутая по касательной.
-    const mid = (s0 + s1) / 2;
-    const lr = radius + 7;
-    const lx = vx + Math.cos(mid) * lr;
-    const ly = vy + Math.sin(mid) * lr;
-    g.save();
-    g.translate(lx, ly);
-    // Поворот по касательной к дуге в точке подписи.
-    let rot = mid + Math.PI / 2;
-    while (rot > Math.PI) rot -= Math.PI * 2;
-    while (rot <= -Math.PI) rot += Math.PI * 2;
-    // Не вверх ногами: если угол вне (-90°, +90°], добавляем 180°.
-    if (rot > Math.PI / 2 || rot <= -Math.PI / 2) rot += Math.PI;
-    g.rotate(rot);
-    g.font = '11px system-ui, sans-serif';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    // Компактная подложка цветом фона под реальными границами текста.
-    const m = g.measureText(label);
-    const tw = m.width;
-    const asc = m.actualBoundingBoxAscent || 6;
-    const desc = m.actualBoundingBoxDescent || 6;
-    if (opts.bg) {
-      g.fillStyle = opts.bg;
-      g.fillRect(-tw / 2 - 2, -asc - 1, tw + 4, asc + desc + 2);
-    }
-    g.fillStyle = color;
-    g.fillText(label, 0, 0);
-    g.restore();
-
-    return {
-      kind: 'arc', id: opts.id || null,
-      cx: vx, cy: vy, r: radius, a0: s0, a1: s1, ccw: false,
-      label: { x: lx - tw / 2, y: ly - 8, w: tw, h: 16 },
-    };
+    const ray = angleArcRay(X, Y, v);
+    if (!ray) return null;
+    return drawArcDim(g, ray.vx, ray.vy, radius, 0, ray.aLine, color, label, opts.bg, opts.id);
   }
 
-  /** Продолжение линии горизонта z = zFloor влево до края canvas. */
+  /** Линия подошвы z = zFloor: от левого края canvas до правого конца площадки. */
   function drawHorizonLine(g, X, Y, sc, C) {
     if (sc.zFloor == null) return;
     const h = sc.projDims && sc.projDims.horizon;
     const y = Y(sc.zFloor);
-    const xEnd = h ? X(h.seg.s2) : X(sc.sMax);
+    // Конец линии — правый край площадки, но не короче зоны вершин дуг углов,
+    // иначе дуги «висят» в воздухе над обрывом линии подошвы.
+    let xEnd = h ? Math.max(X(h.seg.s1), X(h.seg.s2)) : X(sc.sMax);
+    for (const v of [sc.slopeVertex, sc.projWellVertex, sc.factWellVertex]) {
+      if (v) xEnd = Math.max(xEnd, X(v.s) + 8);
+    }
     g.strokeStyle = C.proj;
     g.lineWidth = 1.5;
     g.beginPath();
@@ -817,22 +935,52 @@ export function createSectionModal({ state }) {
       return out;
     }
 
-    if (sc.slopeVertex && !hid.has('slope')) {
-      const h = drawAngleArc(g, X, Y, sc.slopeVertex, radii.slope, C.proj,
-        `${sc.slopeVertex.angle.toFixed(0)}°`, { bg: C.bg, id: 'slope' });
-      if (h) out.push(h);
-    }
-    if (sc.projWellVertex && !hid.has('proj')) {
-      const h = drawAngleArc(g, X, Y, sc.projWellVertex, radii.proj, C.proj,
-        `${sc.projWellVertex.angle.toFixed(0)}°`, { bg: C.bg, id: 'proj' });
-      if (h) out.push(h);
-    }
+    // Масштаб экрана (px на метр) и высота уступа на экране.
+    const scale = Math.abs(X(1) - X(0)) || 1;
+    const benchHeightPx = Math.max(1, (sc.z0 - sc.zFloor) * scale);
+    // Внешняя дуга не должна вылезать выше устья скважины.
+    const maxR = Math.max(36, 0.82 * benchHeightPx);
+
+    // Дуги в порядке от меньшей к большей: факт → проект → откос.
+    const items = [];
     if (sc.factWellVertex && !hid.has('fact')) {
       const differs = sc.projWell && Math.abs(sc.factWell.angle - sc.projWell.angle) > 0.5;
       if (differs || !sc.projWell) {
-        const h = drawAngleArc(g, X, Y, sc.factWellVertex, radii.fact, C.actual,
-          `${sc.factWellVertex.angle.toFixed(0)}°`, { bg: C.bg, id: 'fact' });
-        if (h) out.push(h);
+        items.push({ v: sc.factWellVertex, r: radii.fact, color: C.actual, id: 'fact' });
+      }
+    }
+    if (sc.projWellVertex && !hid.has('proj')) {
+      items.push({ v: sc.projWellVertex, r: radii.proj, color: C.proj, id: 'proj' });
+    }
+    if (sc.slopeVertex && !hid.has('slope')) {
+      items.push({ v: sc.slopeVertex, r: radii.slope, color: C.proj, id: 'slope' });
+    }
+
+    const drawnLabels = [];
+    let prevR = 0;
+    for (const it of items) {
+      const ray = angleArcRay(X, Y, it.v);
+      if (!ray) continue;
+
+      // Базовый шаг радиусов: проект ≥ факт + 38 px, откос ≥ проект + 42 px.
+      const gap = it.id === 'proj' ? 38 : it.id === 'slope' ? 42 : 0;
+      let r = Math.min(Math.max(it.r, prevR + gap), maxR);
+
+      // Разводим подписи: пока подпись ближе 30 px к уже нарисованной —
+      // увеличиваем радиус шагом 12 px (в пределах maxR).
+      let geom = arcGeom(ray.vx, ray.vy, r, 0, ray.aLine);
+      while (r + 12 <= maxR &&
+             drawnLabels.some(p => Math.hypot(geom.lx - p.x, geom.ly - p.y) < 30)) {
+        r += 12;
+        geom = arcGeom(ray.vx, ray.vy, r, 0, ray.aLine);
+      }
+
+      const h = drawAngleArc(g, X, Y, it.v, r, it.color,
+        `${it.v.angle.toFixed(0)}°`, { bg: C.bg, id: it.id });
+      if (h) {
+        out.push(h);
+        drawnLabels.push({ x: geom.lx, y: geom.ly });
+        prevR = r;
       }
     }
     return out;
@@ -1591,8 +1739,10 @@ export function createSectionModal({ state }) {
     selWell.selectedIndex = 0;
   }
 
-  function populateDtms() {
-    const dtms = state.layers.filter(L => L.kind === 'dtm' && L.resolved !== false);
+  /** Списки поверхностей: только .dtm (триангуляция). */
+  function populateSurfaces() {
+    const surfaces = state.layers.filter(L => L.kind === 'dtm' && L.resolved !== false);
+
     for (const sel of [selFact, selProj]) {
       const prev = sel.value;
       sel.innerHTML = '';
@@ -1600,17 +1750,17 @@ export function createSectionModal({ state }) {
       none.value = '';
       none.textContent = 'Не выбрано';
       sel.appendChild(none);
-      for (const L of dtms) {
+      for (const L of surfaces) {
         const o = document.createElement('option');
         o.value = L.id;
         o.textContent = L.name;
         sel.appendChild(o);
       }
-      if (prev && dtms.some(L => L.id === prev)) sel.value = prev;
+      if (prev && surfaces.some(L => L.id === prev)) sel.value = prev;
     }
     // Автовыбор: факт — первая поверхность, проект — вторая (если есть).
-    if (!selFact.value && dtms[0]) selFact.value = dtms[0].id;
-    if (!selProj.value && dtms[1]) selProj.value = dtms[1].id;
+    if (!selFact.value && surfaces[0]) selFact.value = surfaces[0].id;
+    if (!selProj.value && surfaces[1]) selProj.value = surfaces[1].id;
   }
 
   // ── Интерактивность ──
@@ -2248,7 +2398,7 @@ export function createSectionModal({ state }) {
     updateToolButtons();
     updateDeleteBtn();
     canvas.style.cursor = '';
-    populateDtms();
+    populateSurfaces();
     populateWells();
     modal.hidden = false;
     requestAnimationFrame(() => { resize(); rebuild(true); });

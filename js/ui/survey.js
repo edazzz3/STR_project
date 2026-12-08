@@ -1,7 +1,8 @@
 // Модал промера БВР: выбор слоя и стринга, таблица ввода факт. глубины и угла.
 // Сортировка по любому столбцу. Автозапятая. Enter → следующая строка.
 import {
-  loadSurvey, saveSurvey, exportSurveyCsv, exportSurveyJson, importSurveyJson,
+  loadSurvey, saveSurvey, exportSurveyCsv, importSurveyCsv,
+  hasSurveyRecords,
 } from '../surveyStore.js';
 import { downloadStrFile } from '../strWriter.js';
 import { createSectionModal } from './section.js';
@@ -38,11 +39,6 @@ function formatProject(v) {
   if (v == null || v === '' || v === '—') return '—';
   const n = +String(v).replace(',', '.');
   return Number.isFinite(n) ? n.toFixed(1) : '—';
-}
-
-function projectForCsv(v) {
-  const n = +String(v).replace(',', '.');
-  return Number.isFinite(n) ? n.toFixed(1) : '';
 }
 
 function getStrLayers(state) {
@@ -99,11 +95,27 @@ function notify(msg) {
   }
 }
 
-/** Имя файла выгрузки: bvr_fact_YYYY-MM-DD.json (локальная дата). */
+/** Имя файла выгрузки: bvr_fact_YYYY-MM-DD.csv (локальная дата). */
 function factFileName() {
   const d = new Date();
   const pad = n => String(n).padStart(2, '0');
-  return `bvr_fact_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
+  return `bvr_fact_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.csv`;
+}
+
+/**
+ * Скачивание Blob-файла. Ссылка обязательно добавляется в DOM и удаляется после клика,
+ * а URL освобождается с задержкой — иначе на Android/iOS скачивание не срабатывает.
+ */
+function downloadBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** Сравнение: пустые всегда в конец (при asc); при desc — в начало. Числа по-числовому. */
@@ -120,7 +132,7 @@ function compareValues(a, b) {
   return String(a).localeCompare(String(b));
 }
 
-export function createSurveyModal({ state, onChanged }) {
+export function createSurveyModal({ state, onChanged, onOpenPlan }) {
   const modal = document.getElementById('surveyModal');
   const infoModal = document.getElementById('surveyInfoModal');
   const selLayer = document.getElementById('surveyLayer');
@@ -128,11 +140,16 @@ export function createSurveyModal({ state, onChanged }) {
   const header = document.getElementById('surveyHeader');
   const tbody = document.getElementById('surveyTbody');
   const thead = modal.querySelector('.survey-table thead');
-  const btnExport = document.getElementById('surveyExport');
+  // Футер: «Импорт» и «Экспорт» — выпадающие меню, «Разрез», «План», «Закрыть».
+  const btnImport = document.getElementById('surveyImportBtn');
+  const importMenu = document.getElementById('surveyImportMenu');
+  const btnImportCsv = document.getElementById('surveyImportCsv');
+  const btnExport = document.getElementById('surveyExportBtn');
+  const exportMenu = document.getElementById('surveyExportMenu');
+  const btnExportCsv = document.getElementById('surveyExportCsv');
   const btnExportStr = document.getElementById('surveyExportStr');
   const btnSection = document.getElementById('surveySection');
-  const btnFactDownload = document.getElementById('surveyFactDownload');
-  const btnFactUpload = document.getElementById('surveyFactUpload');
+  const btnPlan = document.getElementById('surveyPlan');
   const fileFact = document.getElementById('surveyFactFile');
   const btnClose = document.getElementById('surveyClose');
   const btnInfo = document.getElementById('surveyInfoBtn');
@@ -410,33 +427,88 @@ export function createSurveyModal({ state, onChanged }) {
     toggleSort(th.dataset.sort);
   });
 
-  // ── Экспорт ──
-  btnExport.addEventListener('click', () => {
-    if (!currentLayer || !currentStringId) return;
+  // ── Выпадающие меню футера (открываются вверх) ──
+  const menus = [
+    { btn: btnImport, menu: importMenu },
+    { btn: btnExport, menu: exportMenu },
+  ];
+
+  /** Закрыть все меню, кроме указанного (соседние меню закрываются взаимно). */
+  function closeMenus(except) {
+    for (const m of menus) {
+      if (m === except) continue;
+      m.menu.hidden = true;
+      m.btn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function toggleMenu(entry) {
+    const willOpen = entry.menu.hidden;
+    closeMenus(entry);
+    entry.menu.hidden = !willOpen;
+    entry.btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  }
+
+  for (const m of menus) {
+    m.btn.addEventListener('click', e => {
+      // Не даём клику дойти до document — иначе меню закроется сразу же.
+      e.stopPropagation();
+      toggleMenu(m);
+    });
+    // Клик по пункту меню не всплывает до document; закрытие — в обработчике пункта.
+    m.menu.addEventListener('click', e => e.stopPropagation());
+  }
+
+  // Клик вне меню — закрыть оба.
+  document.addEventListener('click', () => closeMenus(null));
+
+  // Escape: сначала закрываем меню, затем — само окно БВР.
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!importMenu.hidden || !exportMenu.hidden) {
+      closeMenus(null);
+      return;
+    }
+    if (!modal.hidden) close();
+  });
+
+  // ── Экспорт CSV (все введённые факт. данные) ──
+  btnExportCsv.addEventListener('click', () => {
+    closeMenus(null);
+    // Фиксируем введённые значения, чтобы в файл попали уже отформатированные данные.
     tbody.querySelectorAll('input').forEach(inp => formatCell(inp));
     formatAllData(data);
     persist();
-    const values = getValues();
-    const wells = (displayWells.length ? displayWells : currentWells).map(w => ({
-      num: w.num,
-      depth: values[w.key]?.depth || '',
-      projectDepth: projectForCsv(w.projectDepth),
-      angle: values[w.key]?.angle || '',
-    }));
-    exportSurveyCsv({
-      fileName: currentLayer.name,
-      stringId: currentStringId,
-      blockName: currentBlockName(),
-      wells,
-    });
+
+    if (!hasSurveyRecords()) {
+      notify('Нет фактических данных для экспорта');
+      return;
+    }
+
+    const csv = exportSurveyCsv();
+    downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), factFileName());
   });
 
+  // ── Экспорт .str с фактическими данными ──
   btnExportStr.addEventListener('click', () => {
+    closeMenus(null);
     if (!currentLayer || !currentStringId) return;
     tbody.querySelectorAll('input').forEach(inp => formatCell(inp));
     formatAllData(data);
     persist();
     downloadStrFile({ layer: currentLayer, data });
+  });
+
+  // ── Импорт CSV с фактическими данными ──
+  btnImportCsv.addEventListener('click', () => {
+    closeMenus(null);
+    fileFact.click();
+  });
+
+  // ── Экспорт плана БВР (модал из js/ui/planExport.js) ──
+  btnPlan.addEventListener('click', () => {
+    closeMenus(null);
+    if (typeof onOpenPlan === 'function') onOpenPlan();
   });
 
   // ── Разрез по скважине ──
@@ -454,35 +526,23 @@ export function createSurveyModal({ state, onChanged }) {
     });
   });
 
-  // ── Перенос факт. данных между устройствами (JSON) ──
-  btnFactDownload.addEventListener('click', () => {
-    // Фиксируем введённые значения, чтобы в файл попали уже отформатированные данные.
-    tbody.querySelectorAll('input').forEach(inp => formatCell(inp));
-    formatAllData(data);
-    persist();
-
-    const blob = new Blob([exportSurveyJson()], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = factFileName();
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  });
-
-  btnFactUpload.addEventListener('click', () => fileFact.click());
-
+  // ── Загрузка факт. данных из CSV ──
   fileFact.addEventListener('change', async () => {
     const file = fileFact.files && fileFact.files[0];
     if (!file) return;
     try {
       const text = await file.text();
-      const count = importSurveyJson(text);
+      // Контекст открытого окна БВР: файл, стринг и карта «номер скважины → ключ».
+      // Нужен, если в CSV нет `#`-метаданных или имя файла в них слегка отличается.
+      const count = importSurveyCsv(text, {
+        fileName: currentFileName,
+        stringId: currentStringId,
+        wells: currentWells,
+      });
       // Перечитываем данные из хранилища и обновляем таблицу.
       data = currentFileName ? loadSurvey(currentFileName) : {};
       renderTable();
+      // Перерисовка 2D-плана (фактические стволы) — через колбэк приложения.
       if (typeof onChanged === 'function') onChanged();
       notify(`Загружено записей: ${count}`);
     } catch (err) {
@@ -500,6 +560,7 @@ export function createSurveyModal({ state, onChanged }) {
 
   // ── Открытие / закрытие ──
   function open() {
+    closeMenus(null);
     renderLayerOptions();
     const firstLayerId = selLayer.value || (getStrLayers(state)[0]?.id);
     if (firstLayerId) selLayer.value = firstLayerId;
@@ -511,6 +572,7 @@ export function createSurveyModal({ state, onChanged }) {
   }
 
   function close() {
+    closeMenus(null);
     modal.hidden = true;
   }
 
