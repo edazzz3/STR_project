@@ -67,7 +67,13 @@ function makeCircleTexture() {
 
 export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  // Ограничиваем DPR: на retina-экранах полный DPR (2–3) даёт 4–9× пикселей
+  // и роняет FPS. 1.5 — компромисс между качеством картинки и скоростью.
+  const BASE_DPR = 1.5;
+  const basePixelRatio = () => Math.min(window.devicePixelRatio || 1, BASE_DPR);
+  renderer.setPixelRatio(basePixelRatio());
+  // Тени в этом вьюере не используются — отключаем расчёт (экономия GPU).
+  renderer.shadowMap.enabled = false;
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0xf4f6f8);
 
@@ -78,7 +84,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
   const sun = new THREE.DirectionalLight(0xffffff, 0.6);
   sun.position.set(1, 2, 1);
   scene.add(sun);
-  // HemisphereLight нужен для MeshStandardMaterial (.dtm), иначе меш будет чёрным.
+  // HemisphereLight нужен для MeshLambertMaterial (.dtm), иначе меш будет чёрным.
   const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
   hemi.position.set(0, 1, 0);
   scene.add(hemi);
@@ -104,6 +110,49 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
   scene.add(measureGroup);
   let active = false;
   const circleTex = makeCircleTexture();
+
+  // ---------- Рендер по требованию ----------
+  // Сцена перерисовывается только когда что-то реально изменилось (камера,
+  // слои, размер), а не каждый кадр — в простое GPU полностью простаивает.
+  let renderScheduled = false;   // кадр уже запланирован в текущем тике
+  let interacting = false;       // активный жест: вращение / зум / панорама
+  let dampingRunning = false;    // камера ещё «затухает» после жеста (damping)
+
+  /** Планирует один кадр; повторные вызовы в том же тике игнорируются. */
+  function requestRender() {
+    if (!active || renderScheduled) return;
+    renderScheduled = true;
+    requestAnimationFrame(renderFrame);
+  }
+
+  function renderFrame() {
+    renderScheduled = false;
+    if (!active) return;
+    // update() возвращает true, если камера действительно сдвинулась (damping).
+    const moved = controls.update();
+    renderer.render(scene, camera);
+    // Пока инерция не затухла — продолжаем кадры, затем останавливаем цикл.
+    if (dampingRunning && !interacting) {
+      if (moved) requestRender();
+      else dampingRunning = false;
+    }
+  }
+
+  // Любое изменение камеры (в т.ч. из OrbitControls/pivot) → один кадр.
+  controls.addEventListener('change', requestRender);
+
+  controls.addEventListener('start', () => {
+    interacting = true;
+    dampingRunning = true;
+    // На время жеста снижаем DPR до 1 — отклик важнее качества.
+    renderer.setPixelRatio(1);
+  });
+
+  controls.addEventListener('end', () => {
+    interacting = false;
+    renderer.setPixelRatio(basePixelRatio());
+    requestRender(); // финальный кадр в полном качестве
+  });
 
   // Материалы поверхностей .dtm по id слоя — для мгновенного изменения
   // цвета и прозрачности без пересборки геометрии и сброса камеры.
@@ -146,15 +195,14 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geom.computeVertexNormals();
 
-    const mat = new THREE.MeshStandardMaterial({
+    // Лёгкий материал: Lambert вместо Standard (нет PBR-расчётов roughness/metalness).
+    const mat = new THREE.MeshLambertMaterial({
       color: dtmColorOf(L, theme),
       side: THREE.DoubleSide,
       transparent: true,
       opacity: dtmOpacityOf(L),
       flatShading: true,
       depthWrite: false,
-      roughness: 0.9,
-      metalness: 0.0,
     });
     content.add(new THREE.Mesh(geom, mat));
     dtmMats.set(L.id, mat);
@@ -197,6 +245,117 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     return line;
   }
 
+  /**
+   * Собирает геометрию одного слоя .str/.txt в минимальное число объектов:
+   *  - все линии стрингов и стволы скважин → ОДИН THREE.LineSegments (vertexColors);
+   *  - точки → по одному THREE.Points на каждый размер (vertexColors);
+   *  - устья скважин → ОДИН THREE.InstancedMesh.
+   * Это сокращает число draw calls с сотен/тысяч до 2–4 на слой.
+   */
+  function buildLayerGeometry(L, v, theme, collarRadius) {
+    const { pts, groups } = L;
+    const linePos = [];   // x,y,z — по 2 вершины на каждый отрезок
+    const lineCol = [];   // r,g,b на каждую вершину
+    const pointBuckets = new Map(); // размер точки → { pos, col }
+    const collarPos = []; // позиции устьев скважин
+    const collarCol = []; // цвета устьев скважин
+
+    for (const g of groups) {
+      if (isStreamHidden(g, L)) continue;
+
+      const st = styleFor(g, theme);
+      const col = new THREE.Color(st.color || '#888888');
+
+      const isDrillGroup = g.idx.some(i => pts[i] && pts[i].drill);
+      const drawIdx = (st.kind === 'points' && isDrillGroup)
+        ? g.idx.filter(i => pts[i] && pts[i].drill)
+        : g.idx;
+      if (!drawIdx.length) continue;
+
+      if (st.kind === 'points') {
+        const size = Math.max(3, (st.size || 3) * 2);
+        let bucket = pointBuckets.get(size);
+        if (!bucket) { bucket = { pos: [], col: [] }; pointBuckets.set(size, bucket); }
+        for (const i of drawIdx) {
+          const p = pts[i];
+          if (!p) continue;
+          const q = v(p);
+          // Устье скважины рисуем инстансом сферы, остальные точки — общим Points.
+          if (p.drill) { collarPos.push(q); collarCol.push(col); continue; }
+          bucket.pos.push(q.x, q.y, q.z);
+          bucket.col.push(col.r, col.g, col.b);
+        }
+      } else {
+        // Полилиния: каждый отрезок между соседними точками — 2 вершины.
+        for (let k = 0; k + 1 < drawIdx.length; k++) {
+          const a = pts[drawIdx[k]], b = pts[drawIdx[k + 1]];
+          if (!a || !b) continue;
+          const qa = v(a), qb = v(b);
+          linePos.push(qa.x, qa.y, qa.z, qb.x, qb.y, qb.z);
+          lineCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+        }
+      }
+
+      // Стволы скважин (проект/факт) — в тот же LineSegments слоя.
+      for (const i of g.idx) {
+        const p = pts[i];
+        if (!p || !p.drill || !p.drill.end) continue;
+        const qa = v(p), qb = v(p.drill.end);
+        linePos.push(qa.x, qa.y, qa.z, qb.x, qb.y, qb.z);
+        lineCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+      }
+    }
+
+    // --- Один LineSegments на весь слой ---
+    if (linePos.length) {
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute(lineCol, 3));
+      content.add(new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ vertexColors: true })));
+    }
+
+    // --- Точки: один объект на каждый размер точки ---
+    for (const [size, bucket] of pointBuckets) {
+      if (!bucket.pos.length) continue;
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute(bucket.col, 3));
+      content.add(new THREE.Points(geom, new THREE.PointsMaterial({
+        size, sizeAttenuation: false, map: circleTex,
+        transparent: true, alphaTest: 0.5, vertexColors: true,
+      })));
+    }
+
+    // --- Устья скважин: один InstancedMesh на слой ---
+    if (collarPos.length) {
+      const geom = new THREE.SphereGeometry(collarRadius, 8, 6);
+      const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const mesh = new THREE.InstancedMesh(geom, mat, collarPos.length);
+      const m = new THREE.Matrix4();
+      for (let i = 0; i < collarPos.length; i++) {
+        m.makeTranslation(collarPos[i].x, collarPos[i].y, collarPos[i].z);
+        mesh.setMatrixAt(i, m);
+        mesh.setColorAt(i, collarCol[i]);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      // Инстансы разбросаны по всей сцене — общий bbox не считаем.
+      mesh.frustumCulled = false;
+      content.add(mesh);
+
+      // Невидимый прокси-объект для пика (точка вращения / измерение):
+      // InstancedMesh не участвует в ручном переборе точек, а Points — участвует.
+      // visible=false → draw call не создаётся, но traverse() его видит.
+      const pickGeom = new THREE.BufferGeometry();
+      const pickPos = [];
+      for (const q of collarPos) pickPos.push(q.x, q.y, q.z);
+      pickGeom.setAttribute('position', new THREE.Float32BufferAttribute(pickPos, 3));
+      const pickProxy = new THREE.Points(pickGeom, new THREE.PointsMaterial({ size: 1 }));
+      pickProxy.visible = false;
+      content.add(pickProxy);
+    }
+  }
+
   const pivot = createPivot({
     canvas, camera, controls, content,
     getPlaneY: () => 0,
@@ -204,7 +363,12 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
 
   let panning = false, lastX = 0, lastY = 0;
   canvas.addEventListener('pointerdown', e => {
-    if (e.button === 1) { panning = true; lastX = e.clientX; lastY = e.clientY; e.preventDefault(); }
+    if (e.button === 1) {
+      panning = true; lastX = e.clientX; lastY = e.clientY; e.preventDefault();
+      // Панорамирование средней кнопкой — тоже «жест»: снижаем DPR на время движения.
+      interacting = true; dampingRunning = true;
+      renderer.setPixelRatio(1);
+    }
   });
   canvas.addEventListener('pointermove', e => {
     if (!panning) return;
@@ -218,7 +382,15 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     controls.target.add(offset);
     controls.update();
   });
-  const endPan = e => { if (e.button === 1) panning = false; };
+  const endPan = e => {
+    if (!panning) return;
+    // pointerleave приходит с button = -1 — завершаем жест и в этом случае.
+    if (e.type !== 'pointerleave' && e.button !== 1) return;
+    panning = false;
+    interacting = false;
+    renderer.setPixelRatio(basePixelRatio());
+    requestRender();
+  };
   canvas.addEventListener('pointerup', endPan);
   canvas.addEventListener('pointerleave', endPan);
   canvas.addEventListener('contextmenu', e => e.preventDefault());
@@ -257,13 +429,14 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     for (const o of [...measureGroup.children]) {
       measureGroup.remove(o);
       o.geometry && o.geometry.dispose();
-      o.material && o.material.dispose && o.material.dispose();
+      // LineMaterial берётся из кэша lineMaterials — его освобождает setTheme().
+      if (o.material && !o.material.isLineMaterial) o.material.dispose && o.material.dispose();
     }
   }
 
   function rebuildMeasureVisual() {
     clearMeasureVisual();
-    if (!measureActive || !measureP1) return;
+    if (!measureActive || !measureP1) { requestRender(); return; }
 
     const mGeom = new THREE.BufferGeometry().setFromPoints([measureP1]);
     const mMat = new THREE.PointsMaterial({
@@ -280,9 +453,12 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
 
     const mGeom2 = new THREE.BufferGeometry().setFromPoints([measureP2]);
     measureGroup.add(new THREE.Points(mGeom2, mMat));
+    requestRender();
   }
 
   function pickMeasurePoint(clientX, clientY) {
+    // Во время вращения/панорамирования не тратим время на перебор точек.
+    if (interacting) return null;
     const rect = canvas.getBoundingClientRect();
     let best = null, bestD = PICK_RADIUS_PX;
 
@@ -304,6 +480,13 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
           v.fromBufferAttribute(attr, i);
           processWorldPoint(v);
         }
+      } else if (o.isLineSegments && o.geometry && o.geometry.attributes.position) {
+        // Склеенные линии слоя: вершины идут парами (начало/конец отрезка).
+        const attr = o.geometry.attributes.position;
+        for (let i = 0; i < attr.count; i++) {
+          v.fromBufferAttribute(attr, i);
+          processWorldPoint(v);
+        }
       } else if (o.isLine2 && o.geometry) {
         const start = o.geometry.getAttribute('instanceStart');
         const end = o.geometry.getAttribute('instanceEnd');
@@ -319,6 +502,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
   }
 
   function handleMeasureTap(clientX, clientY) {
+    if (interacting) return false;
     const p = pickMeasurePoint(clientX, clientY);
     if (!p) {
       onInfo && onInfo('Рядом нет точки — тапните по точке данных');
@@ -358,12 +542,15 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
     updateResolutions();
+    requestRender();
   }
   addEventListener('resize', resize);
 
   function clear() {
     for (const o of [...content.children]) {
       content.remove(o);
+      // InstancedMesh держит instanceMatrix/instanceColor вне geometry — освобождаем отдельно.
+      if (o.isInstancedMesh && o.dispose) o.dispose();
       o.geometry && o.geometry.dispose();
       if (o.material) {
         if (Array.isArray(o.material)) o.material.forEach(m => m.dispose && m.dispose());
@@ -384,6 +571,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     mat.color.set(dtmColorOf(L, themeNow()));
     mat.opacity = dtmOpacityOf(L);
     mat.needsUpdate = true;
+    requestRender();
   }
 
   function build(layers, { preserveCamera = false } = {}) {
@@ -403,12 +591,22 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     // чтобы при переключении видимости мир не смещался.
     const allLayers = layers.filter(L => L.kind === 'str' || L.kind === 'txt' || L.kind === 'dtm');
     const allPts = allLayers.flatMap(L => L.pts || []);
-    if (!allPts.length) return;
+    if (!allPts.length) { requestRender(); return; }
 
     let sx = 0, sy = 0, sz = 0;
     for (const p of allPts) { sx += p.x; sy += p.y; sz += p.z; }
     const cx = sx / allPts.length, cy = sy / allPts.length, cz = sz / allPts.length;
     const v = p => new THREE.Vector3(p.x - cx, p.z - cz, -(p.y - cy));
+
+    // Габарит сцены — нужен для радиуса сфер-устьев скважин (InstancedMesh).
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const p of allPts) {
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+      if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
+    }
+    const extent = Math.max(maxX - minX, maxY - minY, maxZ - minZ) || 100;
+    const collarRadius = Math.max(extent * 0.0018, 0.05);
 
     const theme = themeNow();
 
@@ -416,40 +614,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     for (const L of allLayers) {
       if (!L.visible) continue;
       if (L.kind === 'dtm') { buildDtmMesh(L, v, theme); continue; }
-      const { pts, groups } = L;
-      for (const g of groups) {
-        if (isStreamHidden(g, L)) continue;
-
-        const st = styleFor(g, theme);
-
-        const isDrillGroup = g.idx.some(i => pts[i].drill);
-        const drawIdx = (st.kind === 'points' && isDrillGroup)
-          ? g.idx.filter(i => pts[i].drill)
-          : g.idx;
-        if (!drawIdx.length) continue;
-
-        if (st.kind === 'points') {
-          const points = drawIdx.map(i => v(pts[i]));
-          const geom = new THREE.BufferGeometry().setFromPoints(points);
-          const pointSize = Math.max(3, (st.size || 3) * 2);
-          content.add(new THREE.Points(geom, new THREE.PointsMaterial({
-            color: st.color, size: pointSize, sizeAttenuation: false,
-            map: circleTex, transparent: true, alphaTest: 0.5,
-          })));
-        } else {
-          const points = drawIdx.map(i => v(pts[i]));
-          if (points.length >= 2) {
-            content.add(createFatLine(points, st.color, st.width || 1));
-          }
-        }
-
-        for (const i of g.idx) {
-          const p = pts[i];
-          if (!p.drill) continue;
-          const stem = [v(p), v(p.drill.end)];
-          content.add(createFatLine(stem, st.color, 1));
-        }
-      }
+      buildLayerGeometry(L, v, theme, collarRadius);
     }
 
     if (preserveCamera) {
@@ -469,6 +634,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
       controls.update();
     }
     updateResolutions();
+    requestRender();
   }
 
   function setView(kind) {
@@ -484,6 +650,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     }
     camera.lookAt(target);
     controls.update();
+    requestRender();
   }
 
   function setMeasureMode(v) {
@@ -492,14 +659,8 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     md.active = false; md.id = null;
     if (measureActive) onInfo && onInfo('Режим измерения: тапните точку');
     rebuildMeasureVisual();
+    requestRender();
     return measureActive;
-  }
-
-  function loop() {
-    if (!active) return;
-    requestAnimationFrame(loop);
-    controls.update();
-    renderer.render(scene, camera);
   }
 
   return {
@@ -513,16 +674,21 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
       scene.background = new THREE.Color(themeNow() === 'dark' ? 0x0f172a : 0xf4f6f8);
       for (const m of lineMaterials.values()) m.dispose();
       lineMaterials.clear();
+      requestRender();
     },
     setEnabled(v) {
       active = v;
       canvas.style.display = v ? 'block' : 'none';
       if (v) {
         resize();
-        loop();
+        requestRender();
         requestAnimationFrame(() => { if (active) resize(); });
       } else {
         pivot.cancel();
+        // Если 3D выключили посреди жеста — возвращаем штатный DPR.
+        interacting = false;
+        dampingRunning = false;
+        renderer.setPixelRatio(basePixelRatio());
       }
     },
   };
