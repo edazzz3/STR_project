@@ -77,14 +77,16 @@ const streamsModal = createStreamsModal({
 const pdfPagesModal = createPdfPagesModal();
 
 // Экспорт плана БВР на лист А4 (PNG / PDF).
+// renderSheet — публичный рендер листа плана: используется окном разрезов
+// для пакетного экспорта «план блока + разрезы скважин» в один PDF.
 const planExport = createPlanExport({ state, r2, onInfo: setInfo });
 
 // onChanged — после импорта факт. данных из CSV перерисовываем 2D-план (факт. стволы).
-// onOpenPlan — кнопка «План» в окне БВР открывает тот же модал экспорта плана.
+// renderPlanSheet — рендер листа плана, прокидывается в модал разреза.
 const surveyModal = createSurveyModal({
   state,
   onChanged: () => redraw(false),
-  onOpenPlan: () => planExport.open(),
+  renderPlanSheet: planExport.renderSheet,
 });
 
 const georefUI = createGeorefModal({

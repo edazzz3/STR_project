@@ -3,6 +3,7 @@
 //   s = 0 — устье, s > 0 — вдоль азимута, z — отметка по вертикали.
 // Треугольники выбранных .dtm пересекаются с плоскостью, проектный/фактический
 // стволы строятся по той же векторной математике, что и computeDrill в strParser.js.
+import { createSignaturePad, drawSignatureImage, canvasesToPdfBlob } from './planExport.js';
 
 const DEG = Math.PI / 180;
 
@@ -37,6 +38,32 @@ function num(v) {
   if (v == null || v === '') return null;
   const n = +String(v).replace(',', '.');
   return Number.isFinite(n) ? n : null;
+}
+
+/** Название блока — имя слоя без расширения файла (vi-976-90.str → vi-976-90). */
+function blockNameOf(layer) {
+  if (!layer || !layer.name) return '';
+  return String(layer.name).replace(/\.[^.]+$/, '').trim();
+}
+
+/**
+ * Заголовок «Блок: …» в верхней левой части чертёжного листа.
+ * Чёрный полужирный шрифт с плотной белой обводкой — текст читается поверх
+ * линий разреза и сетки горизонтов.
+ */
+function drawSheetTitle(g, x, y, text) {
+  if (!text) return;
+  g.save();
+  g.font = 'bold 30px system-ui, sans-serif';
+  g.textAlign = 'left';
+  g.textBaseline = 'top';
+  g.lineJoin = 'round';
+  g.lineWidth = 4;
+  g.strokeStyle = '#ffffff';
+  g.strokeText(text, x, y);
+  g.fillStyle = '#000000';
+  g.fillText(text, x, y);
+  g.restore();
 }
 
 // ── Геометрия плоскости разреза ──────────────────────────────────────────────
@@ -289,69 +316,9 @@ function drawLegend(g, x, y, w, h) {
   g.restore();
 }
 
-// ── Офлайн-генерация PDF (А4, 1 страница) ────────────────────────────────────
-
-/**
- * Сборка минимального PDF 1.4 из одного JPEG-изображения страницы.
- * Без сторонних библиотек: 5 объектов + таблица xref с точными смещениями.
- */
-function canvasToPdfBlob(canvas) {
-  // JPEG-поток страницы: качество 0.92 — компромисс размера и чёткости линий.
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-  const bin = atob(base64);
-  const jpeg = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) jpeg[i] = bin.charCodeAt(i);
-
-  const enc = new TextEncoder();
-  const parts = [];
-  const offsets = [];   // байтовые смещения объектов 1..5
-  let size = 0;
-
-  const push = chunk => {
-    const bytes = typeof chunk === 'string' ? enc.encode(chunk) : chunk;
-    parts.push(bytes);
-    size += bytes.length;
-  };
-
-  // Запись объекта: заголовок, необязательный поток, закрытие.
-  const writeObj = (num, dict, stream) => {
-    offsets[num] = size;
-    push(`${num} 0 obj\n${dict}\n`);
-    if (stream) {
-      push('stream\n');
-      push(stream);
-      push('\nendstream\n');
-    }
-    push('endobj\n');
-  };
-
-  push('%PDF-1.4\n');
-
-  writeObj(1, '<< /Type /Catalog /Pages 2 0 R >>');
-  writeObj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
-  writeObj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] ' +
-    '/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>');
-  writeObj(4,
-    `<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} ` +
-    `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>`,
-    jpeg);
-
-  // Контент страницы: изображение растянуто на весь лист А4 (595.28×841.89 pt).
-  const content = 'q 595.28 0 0 841.89 0 0 cm /Im0 Do Q';
-  writeObj(5, `<< /Length ${content.length} >>`, content);
-
-  // Таблица xref: объект 0 — свободный, далее смещения объектов 1..5.
-  const xrefOffset = size;
-  let xref = 'xref\n0 6\n0000000000 65535 f \n';
-  for (let i = 1; i <= 5; i++) {
-    xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
-  }
-  push(xref);
-  push(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
-
-  return new Blob(parts, { type: 'application/pdf' });
-}
+// ── Скачивание файлов ────────────────────────────────────────────────────────
+// PDF собирается общим многостраничным генератором canvasesToPdfBlob
+// из js/ui/planExport.js (импортируется выше).
 
 /** Скачивание Blob через временную ссылку. */
 function downloadBlob(blob, filename) {
@@ -367,7 +334,7 @@ function downloadBlob(blob, filename) {
 
 // ── Модал ────────────────────────────────────────────────────────────────────
 
-export function createSectionModal({ state }) {
+export function createSectionModal({ state, renderPlanSheet }) {
   const modal = document.getElementById('sectionModal');
   const canvas = document.getElementById('sectionCanvas');
   const wrap = canvas.parentElement;
@@ -383,12 +350,28 @@ export function createSectionModal({ state }) {
   const btnAngle = document.getElementById('sectionDimAngle');
   const btnDelete = document.getElementById('sectionDimDelete');
   const btnExport = document.getElementById('sectionExport');
-  const exportWrap = document.getElementById('sectionExportWrap');
-  const exportMenu = document.getElementById('sectionExportMenu');
-  const btnExportPng = document.getElementById('sectionExportPng');
-  const btnExportPdf = document.getElementById('sectionExportPdf');
   const btnClose = document.getElementById('sectionClose');
   const backdrop = modal.querySelector('.modal-backdrop');
+
+  // ── Окно пакетного экспорта (план блока + разрезы скважин) ──
+  const exportModal = document.getElementById('sectionExportModal');
+  const exportBackdrop = exportModal ? exportModal.querySelector('.modal-backdrop') : null;
+  const inpAuthor = document.getElementById('sectionAuthor');
+  const chkPlan = document.getElementById('sectionExportPlan');
+  const selPlanOrientation = document.getElementById('sectionPlanOrientation');
+  const selExportFormat = document.getElementById('sectionExportFormat');
+  const wellsGrid = document.getElementById('sectionWellsGrid');
+  const btnWellsAll = document.getElementById('sectionWellsAll');
+  const btnWellsNone = document.getElementById('sectionWellsNone');
+  const exportStatus = document.getElementById('sectionExportStatus');
+  const btnExportDownload = document.getElementById('sectionExportDownload');
+  const btnExportCancel = document.getElementById('sectionExportCancel');
+
+  // Разовая рукописная подпись: только в памяти canvas, нигде не сохраняется.
+  const signaturePad = createSignaturePad(
+    document.getElementById('sectionSignature'),
+    document.getElementById('sectionSignatureClear')
+  );
 
   const g2d = canvas.getContext('2d');
 
@@ -423,6 +406,11 @@ export function createSectionModal({ state }) {
   function surveyValues() {
     if (!ctx) return {};
     return (ctx.data && ctx.data[ctx.stringId]) || {};
+  }
+
+  /** Название блока — имя слоя текущей выбранной скважины без расширения. */
+  function blockName() {
+    return blockNameOf(ctx && ctx.layer);
   }
 
   // ── Память правок размеров по скважине ──
@@ -1513,6 +1501,27 @@ export function createSectionModal({ state }) {
     return null;
   }
 
+  /**
+   * Компактная подпись «Блок: <название>» в верхнем левом углу канваса.
+   * Белая подложка под текстом — подпись не сливается с подписями горизонтов.
+   */
+  function drawBlockLabel(g, C) {
+    const name = blockName();
+    if (!name) return;
+    const text = `Блок: ${name}`;
+    g.save();
+    g.font = 'bold 12px system-ui, sans-serif';
+    g.textAlign = 'left';
+    g.textBaseline = 'top';
+    const m = g.measureText(text);
+    // Плотная подложка цветом фона: подпись читается поверх сетки и линий.
+    g.fillStyle = C.bg;
+    g.fillRect(10, 8, m.width + 8, 18);
+    g.fillStyle = C.text;
+    g.fillText(text, 14, 11);
+    g.restore();
+  }
+
   function renderScene(g, W, H, camera, exportMode) {
     if (!exportMode) hits = [];
     const C = themeColors(exportMode);
@@ -1638,6 +1647,9 @@ export function createSectionModal({ state }) {
       const h = hits.find(x => x.kind === selected.kind && x.id === selected.id);
       if (h) drawHighlight(g, h, C);
     }
+
+    // Компактная подпись блока — только на интерактивном канвасе.
+    if (!exportMode) drawBlockLabel(g, C);
 
     g.restore();
   }
@@ -2083,6 +2095,11 @@ export function createSectionModal({ state }) {
   // Esc — отмена замера/режима/выделения; Delete/Backspace — удаление выделенного.
   document.addEventListener('keydown', e => {
     if (modal.hidden) return;
+    // Открыто окно пакетного экспорта — Esc закрывает только его.
+    if (exportModal && !exportModal.hidden) {
+      if (e.key === 'Escape') closeExportModal();
+      return;
+    }
     const tag = (e.target && e.target.tagName) || '';
     const inField = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
 
@@ -2118,8 +2135,9 @@ export function createSectionModal({ state }) {
   /**
    * Отрисовка листа А4 в offscreen-canvas: рамка, разрез, легенда,
    * строка «Выполнил». Возвращает готовый canvas 1654×2339.
+   * signatureCanvas — необязательный canvas подписи (для пакетного PDF в итерации 3).
    */
-  function renderExportCanvas(author) {
+  function renderExportCanvas(author, signatureCanvas = null) {
     const out = document.createElement('canvas');
     out.width = A4_W;
     out.height = A4_H;
@@ -2236,6 +2254,16 @@ export function createSectionModal({ state }) {
       }
     }
 
+    // Заголовок блока в верхней левой части рамки. Номер скважины в шапке
+    // листа не выводится, поэтому добавляем его к подписи блока.
+    const bName = blockName();
+    if (bName) {
+      const wNum = scene && scene.well && scene.well.num != null && scene.well.num !== ''
+        ? String(scene.well.num) : '';
+      const title = wNum ? `Блок: ${bName} · Скв. ${wNum}` : `Блок: ${bName}`;
+      drawSheetTitle(g, fx + 24, fy + 36, title);
+    }
+
     // Блок условных обозначений — в нижнем левом углу внутри рамки.
     drawLegend(g, fx, legendY, LEGEND_W, LEGEND_H);
 
@@ -2277,81 +2305,177 @@ export function createSectionModal({ state }) {
     g.moveTo(xStart, yLine);
     g.lineTo(xEnd, yLine);
     g.stroke();
+
+    // Рукописная подпись поверх линии (если пользователь что-то нарисовал).
+    drawSignatureImage(g, signatureCanvas, xStart, xEnd, yLine);
     g.restore();
 
     return out;
   }
 
-  /** Запрос «Фамилия И.О.» с запоминанием последнего значения. null — отмена. */
-  function askAuthor() {
-    const saved = localStorage.getItem('section_export_author') || '';
-    const author = window.prompt('Фамилия И.О. исполнителя:', saved);
-    if (author === null) return null;
-    localStorage.setItem('section_export_author', author.trim());
-    return author;
+  // ── Пакетный экспорт: план блока + разрезы выбранных скважин ──
+
+  /** Короткое сообщение в окне экспорта. */
+  function setExportStatus(msg) {
+    if (exportStatus) exportStatus.textContent = msg || '';
   }
 
-  /** Имя файла экспорта: номер скважины или «well». */
-  function exportBaseName() {
-    const n = scene && scene.well ? scene.well.num : null;
-    return n != null && n !== '' ? String(n) : 'well';
+  /** Безопасное имя файла из названия блока. */
+  function safeFileName(name) {
+    return String(name || 'razrez')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'razrez';
   }
 
-  /** Экспорт листа А4 в PNG. */
-  function exportPng() {
-    if (!scene) return;
-    const author = askAuthor();
-    if (author === null) return;
-    const out = renderExportCanvas(author);
-    const a = document.createElement('a');
-    a.href = out.toDataURL('image/png');
-    a.download = `section_${exportBaseName()}.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  }
-
-  /** Экспорт листа А4 в PDF (офлайн, без библиотек). */
-  function exportPdf() {
-    if (!scene) return;
-    const author = askAuthor();
-    if (author === null) return;
-    const out = renderExportCanvas(author);
-    downloadBlob(canvasToPdfBlob(out), `razrez_skv_${exportBaseName()}.pdf`);
-  }
-
-  // ── Выпадающее меню выбора формата ──
-  function closeExportMenu() {
-    if (!exportMenu) return;
-    exportMenu.hidden = true;
-    if (btnExport) btnExport.setAttribute('aria-expanded', 'false');
-  }
-
-  function openExportMenu() {
-    if (!exportMenu) return;
-    exportMenu.hidden = false;
-    if (btnExport) btnExport.setAttribute('aria-expanded', 'true');
-  }
-
-  if (btnExport && exportMenu) {
-    btnExport.addEventListener('click', e => {
-      e.stopPropagation();
-      if (exportMenu.hidden) openExportMenu();
-      else closeExportMenu();
-    });
-    // Тап вне меню закрывает его (pointerdown работает и на тачскрине).
-    document.addEventListener('pointerdown', e => {
-      if (exportMenu.hidden) return;
-      if (exportWrap && exportWrap.contains(e.target)) return;
-      closeExportMenu();
+  /** Сетка плашек со всеми скважинами текущего стринга. */
+  function renderWellsGrid() {
+    if (!wellsGrid) return;
+    wellsGrid.innerHTML = '';
+    if (!ctx || !ctx.wells.length) return;
+    const cur = Math.max(0, selWell.selectedIndex);
+    ctx.wells.forEach((w, i) => {
+      const label = document.createElement('label');
+      label.className = 'section-well-chip';
+      const inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.dataset.idx = String(i);
+      inp.checked = i === cur;
+      const span = document.createElement('span');
+      span.textContent = w.num != null && w.num !== '' ? String(w.num) : `#${i + 1}`;
+      label.appendChild(inp);
+      label.appendChild(span);
+      wellsGrid.appendChild(label);
     });
   }
-  if (btnExportPng) {
-    btnExportPng.addEventListener('click', () => { closeExportMenu(); exportPng(); });
+
+  /** Отмеченные индексы скважин в порядке номеров. */
+  function selectedWellIndices() {
+    if (!wellsGrid || !ctx) return [];
+    const out = [];
+    wellsGrid.querySelectorAll('input[type=checkbox]').forEach(inp => {
+      if (inp.checked) out.push(+inp.dataset.idx);
+    });
+    out.sort((a, b) => {
+      const na = num(ctx.wells[a] && ctx.wells[a].num);
+      const nb = num(ctx.wells[b] && ctx.wells[b].num);
+      if (na != null && nb != null) return na - nb;
+      if (na != null) return -1;
+      if (nb != null) return 1;
+      return a - b;
+    });
+    return out;
   }
-  if (btnExportPdf) {
-    btnExportPdf.addEventListener('click', () => { closeExportMenu(); exportPdf(); });
+
+  /** Отметить скважины по предикату (текущая / все / снять все). */
+  function checkWells(predicate) {
+    if (!wellsGrid) return;
+    wellsGrid.querySelectorAll('input[type=checkbox]').forEach(inp => {
+      inp.checked = predicate(+inp.dataset.idx);
+    });
   }
+
+  function openExportModal() {
+    if (!ctx) return;
+    if (inpAuthor) inpAuthor.value = localStorage.getItem('section_export_author') || '';
+    if (chkPlan) chkPlan.checked = false;
+    if (selPlanOrientation) selPlanOrientation.value = 'landscape';
+    if (selExportFormat) selExportFormat.value = 'auto';
+    setExportStatus('');
+    renderWellsGrid();
+    signaturePad.clear();
+    if (exportModal) exportModal.hidden = false;
+  }
+
+  function closeExportModal() {
+    signaturePad.clear();
+    if (exportModal) exportModal.hidden = true;
+  }
+
+  /**
+   * Лист разреза для произвольной скважины стринга.
+   * Временно переключает сцену, затем возвращает экран к прежней скважине.
+   */
+  function renderSheetForWell(wellIndex, author, signatureCanvas) {
+    const prev = selWell.selectedIndex;
+    selWell.selectedIndex = wellIndex;
+    buildScene();
+    const out = renderExportCanvas(author, signatureCanvas);
+    // Возвращаем экран к той скважине, которую пользователь смотрел.
+    selWell.selectedIndex = prev;
+    buildScene();
+    draw();
+    return out;
+  }
+
+  /** Сборка пакета листов и скачивание (PDF или PNG для одного листа). */
+  function doExport() {
+    if (!ctx) return;
+
+    const author = inpAuthor ? inpAuthor.value.trim() : '';
+    localStorage.setItem('section_export_author', author);
+
+    const wantPlan = !!(chkPlan && chkPlan.checked);
+    const wellIdx = selectedWellIndices();
+
+    if (!wantPlan && !wellIdx.length) {
+      setExportStatus('Выберите план блока или хотя бы одну скважину');
+      return;
+    }
+
+    // Копия подписи: рендер синхронный, canvas живёт до очистки поля.
+    const sig = signaturePad.getCanvas();
+    const pages = [];
+
+    // 1. План блока — первым листом.
+    if (wantPlan && typeof renderPlanSheet === 'function') {
+      const orientation = selPlanOrientation && selPlanOrientation.value === 'portrait'
+        ? 'portrait' : 'landscape';
+      const canvas = renderPlanSheet({
+        orientation,
+        areaMode: 'all',
+        author,
+        signatureCanvas: sig,
+      });
+      if (canvas) pages.push({ canvas, isLandscape: orientation === 'landscape' });
+    }
+
+    // 2. Разрезы выбранных скважин — в порядке номеров.
+    for (const idx of wellIdx) {
+      const canvas = renderSheetForWell(idx, author, sig);
+      if (canvas) pages.push({ canvas, isLandscape: false });
+    }
+
+    if (!pages.length) {
+      setExportStatus('Не удалось подготовить листы для экспорта');
+      return;
+    }
+
+    // Больше одного листа — всегда один многостраничный PDF.
+    const forcePdf = pages.length > 1;
+    const asPng = !forcePdf && selExportFormat && selExportFormat.value === 'png';
+    const base = `bvr_${safeFileName(blockName())}`;
+
+    if (asPng) {
+      pages[0].canvas.toBlob(blob => {
+        if (blob) downloadBlob(blob, `${base}.png`);
+      }, 'image/png');
+    } else {
+      const blob = canvasesToPdfBlob(pages);
+      if (blob) downloadBlob(blob, `${base}.pdf`);
+    }
+
+    // Сразу после запуска скачивания: очистить подпись и закрыть окно экспорта.
+    signaturePad.clear();
+    if (exportModal) exportModal.hidden = true;
+  }
+
+  if (btnExport) btnExport.addEventListener('click', openExportModal);
+  if (btnExportCancel) btnExportCancel.addEventListener('click', closeExportModal);
+  if (exportBackdrop) exportBackdrop.addEventListener('click', closeExportModal);
+  if (btnExportDownload) btnExportDownload.addEventListener('click', doExport);
+  if (btnWellsAll) btnWellsAll.addEventListener('click', () => checkWells(() => true));
+  if (btnWellsNone) btnWellsNone.addEventListener('click', () => checkWells(() => false));
 
   // ── События UI ──
   selWell.addEventListener('change', () => rebuild(true));
@@ -2375,7 +2499,7 @@ export function createSectionModal({ state }) {
   if (btnDelete) btnDelete.addEventListener('click', deleteSelected);
 
   function close() {
-    closeExportMenu();
+    closeExportModal();
     modal.hidden = true;
   }
   btnClose.addEventListener('click', close);
@@ -2389,6 +2513,7 @@ export function createSectionModal({ state }) {
   // ── Открытие ──
   function open(context) {
     ctx = context;
+    signaturePad.clear();
     fitted = false;
     pending = [];
     hoverSnap = null;

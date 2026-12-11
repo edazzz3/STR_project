@@ -64,6 +64,30 @@ function visibleDataLayers() {
   return (appState.layers || []).filter(L => (L.kind === 'str' || L.kind === 'txt') && L.visible);
 }
 
+/** Название блока — имя слоя без расширения файла (vi-976-90.str → vi-976-90). */
+function blockNameFromLayer(L) {
+  if (!L || !L.name) return '';
+  return String(L.name).replace(/\.[^.]+$/, '').trim();
+}
+
+/**
+ * Название блока для заголовка листа: имя видимого слоя, в котором найдены
+ * скважины контурного ряда (точки со стволом `drill`). Пустая строка — если
+ * скважин нет или имя слоя пустое (тогда подпись не выводится).
+ */
+function findBlockName() {
+  for (const L of visibleDataLayers()) {
+    for (const gr of L.groups) {
+      if (isStreamHidden(gr, L)) continue;
+      for (const i of gr.idx) {
+        const p = L.pts[i];
+        if (p && p.drill) return blockNameFromLayer(L);
+      }
+    }
+  }
+  return '';
+}
+
 function visiblePdfLayers() {
   return (appState.layers || []).filter(L => L.kind === 'pdf' && L.visible && L.affine && L.canvas);
 }
@@ -595,8 +619,32 @@ function drawLegend(g, x, y, w, h) {
   g.restore();
 }
 
-/** Строка «Выполнил: уч. маркшейдер … Фамилия И.О.» в нижней полосе рамки. */
-function drawSignature(g, frameLeft, frameRight, frameBottom, author) {
+/**
+ * Заголовок «Блок: <название>» в верхней левой части чертёжной рамки.
+ * Чёрный полужирный шрифт с плотной белой обводкой (lineWidth = 4) — текст
+ * читается даже поверх линий контура карьера.
+ */
+function drawBlockTitle(g, x, y, name) {
+  const text = name ? `Блок: ${name}` : '';
+  if (!text) return;
+  g.save();
+  g.font = 'bold 30px sans-serif';
+  g.textAlign = 'left';
+  g.textBaseline = 'top';
+  g.lineJoin = 'round';
+  g.lineWidth = 4;
+  g.strokeStyle = WHITE;
+  g.strokeText(text, x, y);
+  g.fillStyle = BLACK;
+  g.fillText(text, x, y);
+  g.restore();
+}
+
+/**
+ * Строка «Выполнил: уч. маркшейдер … Фамилия И.О.» в нижней полосе рамки.
+ * signatureCanvas — необязательный canvas рукописной подписи (null — пустая линия).
+ */
+function drawSignature(g, frameLeft, frameRight, frameBottom, author, signatureCanvas) {
   const padX = 30;
   const signY = frameBottom - 30;
   const authorText = (author || '').trim();
@@ -622,18 +670,25 @@ function drawSignature(g, frameLeft, frameRight, frameBottom, author) {
   // Линия для подписи между текстами.
   const xStart = frameLeft + padX + labelW + 24;
   const xEnd = authorText ? (frameRight - padX - authorW - 24) : (frameRight - padX);
+  const yLine = signY + 4;
   g.lineWidth = 2;
   g.beginPath();
-  g.moveTo(xStart, signY + 4);
-  g.lineTo(xEnd, signY + 4);
+  g.moveTo(xStart, yLine);
+  g.lineTo(xEnd, yLine);
   g.stroke();
+
+  // Рукописная подпись поверх линии (если пользователь что-то нарисовал).
+  drawSignatureImage(g, signatureCanvas, xStart, xEnd, yLine);
   g.restore();
 }
 
 // ── Сборка листа ─────────────────────────────────────────────────────────────
 
-/** Отрисовка листа А4: рамка, план, легенда, строка «Выполнил». */
-function renderSheet({ orientation, areaMode, author }) {
+/**
+ * Отрисовка листа А4: рамка, план, легенда, строка «Выполнил».
+ * signatureCanvas — необязательный canvas подписи (для пакетного PDF в итерации 3).
+ */
+function renderSheet({ orientation, areaMode, author, signatureCanvas = null }) {
   // Промер БВР перечитываем на каждый экспорт — данные могли измениться.
   surveyCache = new Map();
 
@@ -670,37 +725,48 @@ function renderSheet({ orientation, areaMode, author }) {
   const cam = areaMode === 'view' ? viewCamera(planArea) : blockCamera(planArea);
   if (cam) drawPlan(g, planArea, cam);
 
+  // Заголовок блока — имя слоя со скважинами, в верхней левой части рамки.
+  drawBlockTitle(g, frameLeft + 24, frameTop + 36, findBlockName());
+
   // Легенда в левом нижнем углу, нижний край — frameBottom − 110.
   // Всегда ровно три строки (проект / факт глубина / факт угол).
   const legendW = Math.min(780, frameW - 40);
   const legendBottom = frameBottom - LEGEND_GAP;
   drawLegend(g, frameLeft, legendBottom - LEGEND_H, legendW, LEGEND_H);
 
-  // Строка «Выполнил».
-  drawSignature(g, frameLeft, frameRight, frameBottom, author);
+  // Строка «Выполнил» + рукописная подпись.
+  drawSignature(g, frameLeft, frameRight, frameBottom, author, signatureCanvas);
 
   return out;
 }
 
-// ── Офлайн-генерация PDF (А4, 1 страница) ────────────────────────────────────
+/**
+ * Публичный рендер листа плана: возвращает готовый canvas А4 с подписью.
+ * Используется модалом разреза для пакетного экспорта (план + разрезы).
+ */
+export function renderPlanSheet({ orientation, areaMode, author, signatureCanvas = null }) {
+  return renderSheet({ orientation, areaMode, author, signatureCanvas });
+}
+
+// ── Офлайн-генерация PDF (А4, многостраничный) ───────────────────────────────
 
 /**
- * Сборка минимального PDF 1.4 из одного JPEG-изображения страницы.
- * MediaBox зависит от ориентации: книжная 595.28×841.89, альбомная 841.89×595.28.
+ * Сборка минимального PDF 1.4 из массива страниц.
+ * pages = [{ canvas, isLandscape }, ...]
+ *
+ * Структура объектов:
+ *   1 — /Catalog → /Pages 2 0 R
+ *   2 — /Pages с /Count и /Kids
+ *   далее по три объекта на страницу: /Page, /XObject /Im0 (JPEG), /Contents.
+ * MediaBox страницы: альбомная 841.89×595.28, книжная 595.28×841.89.
  */
-function canvasToPdfBlob(canvas, isLandscape) {
-  // JPEG-поток страницы: качество 0.92 — компромисс размера и чёткости линий.
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-  const bin = atob(base64);
-  const jpeg = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) jpeg[i] = bin.charCodeAt(i);
-
-  const [pw, ph] = isLandscape ? [841.89, 595.28] : [595.28, 841.89];
+export function canvasesToPdfBlob(pages) {
+  const list = (pages || []).filter(p => p && p.canvas);
+  if (!list.length) return null;
 
   const enc = new TextEncoder();
   const parts = [];
-  const offsets = [];   // байтовые смещения объектов 1..5
+  const offsets = [];   // байтовые смещения объектов по их номерам
   let size = 0;
 
   const push = chunk => {
@@ -723,29 +789,54 @@ function canvasToPdfBlob(canvas, isLandscape) {
 
   push('%PDF-1.4\n');
 
+  // Номера объектов страниц: 3, 6, 9, ... (по три объекта на страницу).
+  const pageNums = list.map((_, i) => 3 + i * 3);
+
   writeObj(1, '<< /Type /Catalog /Pages 2 0 R >>');
-  writeObj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
-  writeObj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] ` +
-    '/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>');
-  writeObj(4,
-    `<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} ` +
-    `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>`,
-    jpeg);
+  writeObj(2, `<< /Type /Pages /Kids [${pageNums.map(n => `${n} 0 R`).join(' ')}] ` +
+    `/Count ${list.length} >>`);
 
-  // Контент страницы: изображение растянуто на весь лист.
-  const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`;
-  writeObj(5, `<< /Length ${content.length} >>`, content);
+  list.forEach((page, i) => {
+    const pageNum = pageNums[i];
+    const imgNum = pageNum + 1;
+    const contentNum = pageNum + 2;
+    const [pw, ph] = page.isLandscape ? [841.89, 595.28] : [595.28, 841.89];
 
-  // Таблица xref: объект 0 — свободный, далее смещения объектов 1..5.
+    // JPEG-поток страницы: качество 0.92 — компромисс размера и чёткости линий.
+    const dataUrl = page.canvas.toDataURL('image/jpeg', 0.92);
+    const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    const bin = atob(base64);
+    const jpeg = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) jpeg[k] = bin.charCodeAt(k);
+
+    writeObj(pageNum, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] ` +
+      `/Resources << /XObject << /Im0 ${imgNum} 0 R >> >> /Contents ${contentNum} 0 R >>`);
+    writeObj(imgNum,
+      `<< /Type /XObject /Subtype /Image /Width ${page.canvas.width} /Height ${page.canvas.height} ` +
+      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>`,
+      jpeg);
+
+    // Контент страницы: изображение растянуто на весь лист.
+    const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`;
+    writeObj(contentNum, `<< /Length ${content.length} >>`, content);
+  });
+
+  // Таблица xref: объект 0 — свободный, далее смещения всех объектов.
+  const total = 2 + list.length * 3;
   const xrefOffset = size;
-  let xref = 'xref\n0 6\n0000000000 65535 f \n';
-  for (let i = 1; i <= 5; i++) {
+  let xref = `xref\n0 ${total + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= total; i++) {
     xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
   }
   push(xref);
-  push(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+  push(`trailer\n<< /Size ${total + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
 
   return new Blob(parts, { type: 'application/pdf' });
+}
+
+/** Одиночная страница — тонкая обёртка над многостраничным генератором. */
+function canvasToPdfBlob(canvas, isLandscape) {
+  return canvasesToPdfBlob([{ canvas, isLandscape }]);
 }
 
 /** Скачивание Blob через временную ссылку. */
@@ -758,6 +849,172 @@ function downloadBlob(blob, filename) {
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ── Разовая рукописная подпись (нигде не сохраняется) ────────────────────────
+
+// Логический размер поля подписи; canvas масштабируется по devicePixelRatio.
+const SIGN_W = 360;
+const SIGN_H = 110;
+// Цвет росчерка и толщина линии.
+const SIGN_COLOR = '#111111';
+const SIGN_LINE = 2.5;
+
+/**
+ * Поле для разовой рукописной подписи пальцем/мышкой.
+ * Данные живут только в canvas: ни localStorage, ни sessionStorage не используются.
+ * Возвращает { clear, isEmpty, getCanvas }.
+ */
+export function createSignaturePad(canvas, clearBtn) {
+  if (!canvas) {
+    return { clear() {}, isEmpty: () => true, getCanvas: () => null };
+  }
+  const g = canvas.getContext('2d');
+  let drawing = false;
+  let last = null;
+  let dirty = false;
+
+  /** Настройка буфера под devicePixelRatio и параметров линии. */
+  function setup() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(SIGN_W * dpr);
+    canvas.height = Math.round(SIGN_H * dpr);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.lineWidth = SIGN_LINE;
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    g.strokeStyle = SIGN_COLOR;
+  }
+
+  /** Полная очистка поля (при открытии/закрытии окна и после экспорта). */
+  function clear() {
+    g.save();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, canvas.width, canvas.height);
+    g.restore();
+    drawing = false;
+    last = null;
+    dirty = false;
+  }
+
+  /** Координаты указателя в логической системе поля подписи. */
+  function pos(e) {
+    const r = canvas.getBoundingClientRect();
+    const sx = r.width ? SIGN_W / r.width : 1;
+    const sy = r.height ? SIGN_H / r.height : 1;
+    return { x: (e.clientX - r.left) * sx, y: (e.clientY - r.top) * sy };
+  }
+
+  /** Точка от одиночного тапа — чтобы «точка» тоже считалась росчерком. */
+  function dot(p) {
+    g.beginPath();
+    g.arc(p.x, p.y, SIGN_LINE / 2, 0, Math.PI * 2);
+    g.fillStyle = SIGN_COLOR;
+    g.fill();
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    drawing = true;
+    dirty = true;
+    last = pos(e);
+    dot(last);
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* не критично */ }
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!drawing) return;
+    e.preventDefault();
+    const p = pos(e);
+    g.beginPath();
+    g.moveTo(last.x, last.y);
+    g.lineTo(p.x, p.y);
+    g.stroke();
+    last = p;
+  });
+
+  function endStroke(e) {
+    if (!drawing) return;
+    drawing = false;
+    last = null;
+    try { canvas.releasePointerCapture(e.pointerId); } catch { /* не критично */ }
+  }
+  canvas.addEventListener('pointerup', endStroke);
+  canvas.addEventListener('pointercancel', endStroke);
+
+  if (clearBtn) clearBtn.addEventListener('click', clear);
+
+  setup();
+  clear();
+
+  /** Пустое ли поле: проверяем реальные пиксели (росчерк мог быть стёрт). */
+  function isEmpty() {
+    if (!dirty) return true;
+    const w = canvas.width, h = canvas.height;
+    if (!w || !h) return true;
+    const data = g.getImageData(0, 0, w, h).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 8) return false;
+    }
+    return true;
+  }
+
+  return {
+    clear,
+    isEmpty,
+    /** Canvas подписи или null, если ничего не нарисовано. */
+    getCanvas: () => (isEmpty() ? null : canvas),
+  };
+}
+
+/**
+ * Наложение подписи на горизонтальную линию подписи листа.
+ * Росчерк обрезается по bounding box ненулевой альфы и вписывается
+ * по центру линии с сохранением пропорций, слегка перекрывая её снизу.
+ */
+export function drawSignatureImage(g, sigCanvas, xStart, xEnd, yLine) {
+  if (!sigCanvas) return;
+  const sw = sigCanvas.width, sh = sigCanvas.height;
+  if (!sw || !sh) return;
+  const src = sigCanvas.getContext('2d').getImageData(0, 0, sw, sh);
+  const data = src.data;
+
+  // Обрезка пустых полей: bounding box пикселей с ненулевой альфой.
+  let minX = sw, minY = sh, maxX = -1, maxY = -1;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      if (data[(y * sw + x) * 4 + 3] > 8) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return;
+
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+
+  // Целевая высота росчерка и доступная ширина между текстами строки.
+  // Высота увеличена в 2 раза (46 → 92 px) — подпись крупнее на печати.
+  const maxH = 92;
+  const maxW = Math.max(20, (xEnd - xStart) - 16);
+  const scale = Math.min(maxH / bh, maxW / bw);
+  const dw = bw * scale;
+  const dh = bh * scale;
+
+  // Центр по горизонтали; по вертикали — чуть выше линии, низ росчерка
+  // заходит за линию (как живая подпись на бумаге). Коэффициент 0.65
+  // слегка опускает базовую линию, чтобы увеличенный росчерк не наезжал
+  // на верхнюю границу рамки или блок легенды.
+  const dx = (xStart + xEnd) / 2 - dw / 2;
+  const dy = yLine - dh * 0.65;
+
+  g.save();
+  g.drawImage(sigCanvas, minX, minY, bw, bh, dx, dy, dw, dh);
+  g.restore();
 }
 
 // ── Модал настроек экспорта ──────────────────────────────────────────────────
@@ -775,13 +1032,21 @@ export function createPlanExport({ state, r2, onInfo }) {
   const btnCancel = document.getElementById('planCancel');
   const backdrop = modal.querySelector('.modal-backdrop');
 
+  // Разовая рукописная подпись: только в памяти canvas, нигде не сохраняется.
+  const signaturePad = createSignaturePad(
+    document.getElementById('planSignature'),
+    document.getElementById('planSignatureClear')
+  );
+
   function open() {
     // Исполнитель — тот же ключ, что и в модале разреза.
     inpAuthor.value = localStorage.getItem(AUTHOR_KEY) || '';
+    signaturePad.clear();
     modal.hidden = false;
   }
 
   function close() {
+    signaturePad.clear();
     modal.hidden = true;
   }
 
@@ -798,7 +1063,11 @@ export function createPlanExport({ state, r2, onInfo }) {
       return;
     }
 
-    const sheet = renderSheet({ orientation, areaMode, author });
+    // Подпись передаётся в рендер листа; null — если ничего не нарисовано.
+    const sheet = renderSheet({
+      orientation, areaMode, author,
+      signatureCanvas: signaturePad.getCanvas(),
+    });
 
     if (format === 'pdf') {
       downloadBlob(canvasToPdfBlob(sheet, orientation === 'landscape'), 'plan_bvr.pdf');
@@ -808,6 +1077,8 @@ export function createPlanExport({ state, r2, onInfo }) {
       }, 'image/png');
     }
 
+    // После экспорта подпись больше не нужна.
+    signaturePad.clear();
     close();
   }
 
@@ -820,5 +1091,6 @@ export function createPlanExport({ state, r2, onInfo }) {
     if (e.key === 'Escape') close();
   });
 
-  return { open, close };
+  // renderSheet — публичный рендер листа плана для пакетного экспорта из section.js.
+  return { open, close, renderSheet: renderPlanSheet };
 }

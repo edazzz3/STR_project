@@ -468,16 +468,19 @@ label.switch input:checked + .track::after {
 }
 
 /* ── Модалки ─────────────────────────────────────── */
-#fieldsModal, #streamsModal, #georefModal, #pdfPagesModal, #surveyModal, #surveyInfoModal, #sectionModal, #planExportModal {
+#fieldsModal, #streamsModal, #georefModal, #pdfPagesModal, #surveyModal, #surveyInfoModal, #sectionModal, #sectionExportModal, #planExportModal {
   position: fixed; inset: 0; z-index: 20;
   display: flex; align-items: center; justify-content: center;
 }
 #fieldsModal[hidden], #streamsModal[hidden], #georefModal[hidden],
 #pdfPagesModal[hidden], #surveyModal[hidden], #surveyInfoModal[hidden],
-#sectionModal[hidden], #planExportModal[hidden] { display: none; }
+#sectionModal[hidden], #sectionExportModal[hidden], #planExportModal[hidden] { display: none; }
 
 /* Модал разреза — поверх окна БВР */
 #sectionModal { z-index: 25; }
+
+/* Окно пакетного экспорта разреза — строго поверх окна разреза */
+#sectionExportModal { z-index: 45; }
 
 /* Info-модал поверх окна БВР */
 #surveyInfoModal { z-index: 30; }
@@ -1053,6 +1056,173 @@ label.switch input:checked + .track::after {
   outline: none;
   border-color: var(--accent-1);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-1) 25%, transparent);
+}
+
+/* ── Окно пакетного экспорта разреза ── */
+.modal-body-section-export {
+  width: 420px;
+  min-width: 300px;
+  max-width: 94vw;
+  max-height: 88vh;
+  overflow: hidden;
+}
+/* Прокручивается только форма — заголовок и кнопки остаются на месте. */
+.section-export-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 18px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.section-export-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+.section-export-block-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.section-export-plan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.section-export-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--text);
+  cursor: pointer;
+}
+.section-export-check input { width: 18px; height: 18px; }
+.section-export-orient {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.section-export-orient select {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  background: var(--bg-elev);
+  color: var(--text);
+}
+.section-export-wells-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.section-export-quick { display: inline-flex; gap: 6px; }
+.section-export-quick button {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.section-export-quick button:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+/* Прокручиваемая сетка плашек скважин — удобно нажимать пальцем. */
+.section-wells-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+  gap: 6px;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.section-well-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 40px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+.section-well-chip input { width: 16px; height: 16px; margin: 0; }
+.section-well-chip:has(input:checked) {
+  border-color: var(--accent-1);
+  background: color-mix(in srgb, var(--accent-1) 14%, transparent);
+}
+.section-export-status {
+  min-height: 16px;
+  font-size: 12px;
+  color: var(--accent-1);
+}
+
+/* ── Поле рукописной подписи (разовое, не сохраняется) ── */
+.signature-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 220px;
+  max-width: 360px;
+  flex: 1 1 220px;
+}
+.signature-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.signature-clear {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.signature-clear:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+/* Прозрачный фон, адаптивная ширина, без скролла страницы при росписи. */
+.signature-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 360 / 110;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: transparent;
+  touch-action: none;
+  cursor: crosshair;
 }
 
 button[hidden] { display: none !important; }

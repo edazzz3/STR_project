@@ -132,7 +132,7 @@ function compareValues(a, b) {
   return String(a).localeCompare(String(b));
 }
 
-export function createSurveyModal({ state, onChanged, onOpenPlan }) {
+export function createSurveyModal({ state, onChanged, renderPlanSheet }) {
   const modal = document.getElementById('surveyModal');
   const infoModal = document.getElementById('surveyInfoModal');
   const selLayer = document.getElementById('surveyLayer');
@@ -140,7 +140,7 @@ export function createSurveyModal({ state, onChanged, onOpenPlan }) {
   const header = document.getElementById('surveyHeader');
   const tbody = document.getElementById('surveyTbody');
   const thead = modal.querySelector('.survey-table thead');
-  // Футер: «Импорт» и «Экспорт» — выпадающие меню, «Разрез», «План», «Закрыть».
+  // Футер: «Импорт» и «Экспорт» — выпадающие меню, «Закрыть».
   const btnImport = document.getElementById('surveyImportBtn');
   const importMenu = document.getElementById('surveyImportMenu');
   const btnImportCsv = document.getElementById('surveyImportCsv');
@@ -148,8 +148,7 @@ export function createSurveyModal({ state, onChanged, onOpenPlan }) {
   const exportMenu = document.getElementById('surveyExportMenu');
   const btnExportCsv = document.getElementById('surveyExportCsv');
   const btnExportStr = document.getElementById('surveyExportStr');
-  const btnSection = document.getElementById('surveySection');
-  const btnPlan = document.getElementById('surveyPlan');
+  const btnExportPdf = document.getElementById('surveyExportPdf');
   const fileFact = document.getElementById('surveyFactFile');
   const btnClose = document.getElementById('surveyClose');
   const btnInfo = document.getElementById('surveyInfoBtn');
@@ -165,7 +164,8 @@ export function createSurveyModal({ state, onChanged, onOpenPlan }) {
   let data = {};
 
   // Модал вертикального разреза по скважине (см. js/ui/section.js).
-  const sectionModal = createSectionModal({ state });
+  // renderPlanSheet — рендер листа плана для пакетного экспорта (план + разрезы).
+  const sectionModal = createSectionModal({ state, renderPlanSheet });
 
   // Сортировка
   let sortKey = null;   // 'num' | 'depth' | 'project' | 'angle' | null
@@ -505,14 +505,9 @@ export function createSurveyModal({ state, onChanged, onOpenPlan }) {
     fileFact.click();
   });
 
-  // ── Экспорт плана БВР (модал из js/ui/planExport.js) ──
-  btnPlan.addEventListener('click', () => {
+  // ── PDF (План / Разрез): открывает окно разрезов для текущего слоя/стринга ──
+  btnExportPdf.addEventListener('click', () => {
     closeMenus(null);
-    if (typeof onOpenPlan === 'function') onOpenPlan();
-  });
-
-  // ── Разрез по скважине ──
-  btnSection.addEventListener('click', () => {
     if (!currentLayer || !currentStringId) return;
     // Фиксируем введённые значения перед построением.
     tbody.querySelectorAll('input').forEach(inp => formatCell(inp));

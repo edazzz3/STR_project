@@ -317,11 +317,9 @@
         <div class="survey-menu-list" id="surveyExportMenu" hidden>
           <button id="surveyExportCsv" type="button" title="Скачать все введённые фактические данные в CSV">CSV</button>
           <button id="surveyExportStr" type="button" title="Сформировать .str с фактическими данными">.str</button>
+          <button id="surveyExportPdf" type="button" title="Открыть окно разрезов и экспорта PDF">PDF</button>
         </div>
       </div>
-
-      <button id="surveySection" type="button">Разрез</button>
-      <button id="surveyPlan" type="button" title="Экспорт плана БВР на лист А4">План</button>
 
       <input id="surveyFactFile" type="file" accept=".csv,text/csv,text/plain" hidden>
       <div class="modal-actions-right">
@@ -362,16 +360,74 @@
         <button id="sectionDimAngle" class="section-dim-btn" title="Угловой размер">Угловой</button>
         <button id="sectionDimDelete" class="section-dim-btn section-dim-delete" title="Удалить выделенный размер" disabled>Удалить</button>
       </div>
-      <div class="section-export" id="sectionExportWrap">
-        <button id="sectionExport" type="button" aria-haspopup="true" aria-expanded="false">Экспорт</button>
-        <div class="section-export-menu" id="sectionExportMenu" hidden>
-          <button id="sectionExportPng" type="button">PNG (А4)</button>
-          <button id="sectionExportPdf" type="button">PDF (А4)</button>
-        </div>
-      </div>
+      <button id="sectionExport" type="button" title="Экспорт листов А4: план блока и разрезы скважин">Экспорт</button>
     </div>
     <div class="section-canvas-wrap">
       <canvas id="sectionCanvas"></canvas>
+    </div>
+  </div>
+</div>
+
+<!-- Окно пакетного экспорта: план блока + разрезы выбранных скважин -->
+<div id="sectionExportModal" hidden>
+  <div class="modal-backdrop"></div>
+  <div class="modal-body modal-body-section-export">
+    <div class="modal-title">Экспорт разреза</div>
+    <div class="section-export-form">
+      <label class="plan-field">Исполнитель
+        <input id="sectionAuthor" type="text" placeholder="Фамилия И.О." autocomplete="off">
+      </label>
+
+      <!-- Разовая рукописная подпись: живёт только в canvas, нигде не сохраняется -->
+      <div class="signature-field">
+        <div class="signature-head">
+          <span>Подпись (не сохраняется)</span>
+          <button id="sectionSignatureClear" type="button" class="signature-clear">Очистить</button>
+        </div>
+        <canvas id="sectionSignature" class="signature-canvas" width="360" height="110"></canvas>
+      </div>
+
+      <div class="section-export-block">
+        <div class="section-export-block-title">Что экспортировать</div>
+
+        <div class="section-export-plan-row">
+          <label class="section-export-check">
+            <input type="checkbox" id="sectionExportPlan">
+            <span>План блока</span>
+          </label>
+          <label class="section-export-orient">Ориентация
+            <select id="sectionPlanOrientation">
+              <option value="landscape" selected>Альбомная</option>
+              <option value="portrait">Книжная</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="section-export-wells-head">
+          <span>Разрезы скважин</span>
+          <div class="section-export-quick">
+            <button id="sectionWellsAll" type="button">Все</button>
+            <button id="sectionWellsNone" type="button">Снять все</button>
+          </div>
+        </div>
+        <div class="section-wells-grid" id="sectionWellsGrid"></div>
+      </div>
+
+      <label class="plan-field">Формат
+        <select id="sectionExportFormat">
+          <option value="auto" selected>Авто (PDF при нескольких листах)</option>
+          <option value="pdf">PDF</option>
+          <option value="png">PNG (только 1 лист)</option>
+        </select>
+      </label>
+
+      <div class="section-export-status" id="sectionExportStatus"></div>
+    </div>
+    <div class="modal-actions">
+      <button id="sectionExportCancel">Отмена</button>
+      <div class="modal-actions-right">
+        <button id="sectionExportDownload" class="primary">Скачать</button>
+      </div>
     </div>
   </div>
 </div>
@@ -402,6 +458,14 @@
       <label class="plan-field">Исполнитель
         <input id="planAuthor" type="text" placeholder="Фамилия И.О." autocomplete="off">
       </label>
+      <!-- Разовая рукописная подпись: живёт только в canvas, нигде не сохраняется -->
+      <div class="signature-field">
+        <div class="signature-head">
+          <span>Подпись (не сохраняется)</span>
+          <button id="planSignatureClear" type="button" class="signature-clear">Очистить</button>
+        </div>
+        <canvas id="planSignature" class="signature-canvas" width="360" height="110"></canvas>
+      </div>
     </div>
     <div class="modal-actions">
       <button id="planCancel">Отмена</button>
