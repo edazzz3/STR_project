@@ -3,7 +3,10 @@
 //   s = 0 — устье, s > 0 — вдоль азимута, z — отметка по вертикали.
 // Треугольники выбранных .dtm пересекаются с плоскостью, проектный/фактический
 // стволы строятся по той же векторной математике, что и computeDrill в strParser.js.
-import { createSignaturePad, drawSignatureImage, canvasesToPdfBlob } from './planExport.js';
+import {
+  createSignaturePad, canvasesToPdfBlob, renderPlanSheets,
+  gostSheetLayout, drawGostFrame, drawGostLegendGrid, drawGostStamp,
+} from './planExport.js';
 
 const DEG = Math.PI / 180;
 
@@ -26,12 +29,10 @@ const HIT_TOL_TOUCH = 22;
 // безопасен по памяти на мобильных браузерах.
 const A4_W = 1654;
 const A4_H = 2339;
-// Поля рамки: слева больше — под подшивку листа.
-const SHEET_MARGIN = { left: 120, top: 50, right: 50, bottom: 50 };
-// Блок условных обозначений в нижнем левом углу рамки.
-const LEGEND_W = 780;
-const LEGEND_H = 340;
-const LEGEND_GAP = 28;
+// Описание листа для общей геометрии по ГОСТ (рамка, легенда, штамп).
+const A4_SHEET = { w: A4_W, h: A4_H, mmW: 210, mmH: 297 };
+// Полоса условных обозначений разреза выше обычной: 4 пункта в сетку 2×2.
+const SECTION_LEGEND_H_MM = 13.5;
 
 /** Число из поля .str / таблицы промера. Пустые и «завал»/«не отбур» → null. */
 function num(v) {
@@ -44,26 +45,6 @@ function num(v) {
 function blockNameOf(layer) {
   if (!layer || !layer.name) return '';
   return String(layer.name).replace(/\.[^.]+$/, '').trim();
-}
-
-/**
- * Заголовок «Блок: …» в верхней левой части чертёжного листа.
- * Чёрный полужирный шрифт с плотной белой обводкой — текст читается поверх
- * линий разреза и сетки горизонтов.
- */
-function drawSheetTitle(g, x, y, text) {
-  if (!text) return;
-  g.save();
-  g.font = 'bold 30px system-ui, sans-serif';
-  g.textAlign = 'left';
-  g.textBaseline = 'top';
-  g.lineJoin = 'round';
-  g.lineWidth = 4;
-  g.strokeStyle = '#ffffff';
-  g.strokeText(text, x, y);
-  g.fillStyle = '#000000';
-  g.fillText(text, x, y);
-  g.restore();
 }
 
 // ── Геометрия плоскости разреза ──────────────────────────────────────────────
@@ -230,92 +211,6 @@ function rayToward(a, target) {
   return d <= Math.PI / 2 ? a : a + Math.PI;
 }
 
-// ── Блок условных обозначений на листе А4 ────────────────────────────────────
-
-/**
- * Блок «Условные обозначения» в нижнем левом углу листа.
- * Рисуется в листовых пикселях — без масштабирования области разреза.
- */
-function drawLegend(g, x, y, w, h) {
-  const PAD = 22;
-  const RED = '#e11d48';
-  const BLUE = '#2563eb';
-  const BLACK = '#000000';
-
-  g.save();
-
-  // Рамка блока.
-  g.strokeStyle = BLACK;
-  g.lineWidth = 2;
-  g.strokeRect(x, y, w, h);
-
-  // Заголовок блока.
-  g.fillStyle = BLACK;
-  g.font = 'bold 34px system-ui, sans-serif';
-  g.textAlign = 'left';
-  g.textBaseline = 'alphabetic';
-  g.fillText('Условные обозначения', x + PAD, y + PAD + 30);
-
-  // Тонкая линия-разделитель под заголовком.
-  const titleBottom = y + PAD + 30 + 16;
-  g.lineWidth = 1;
-  g.beginPath();
-  g.moveTo(x + PAD, titleBottom);
-  g.lineTo(x + w - PAD, titleBottom);
-  g.stroke();
-
-  // Четыре строки: образец слева, подпись справа.
-  const rowsTop = titleBottom + 12;
-  const rowH = (y + h - PAD - rowsTop) / 4;
-  const sx = x + PAD;        // начало образца
-  const sw = 150;            // длина образца
-  const tx = sx + sw + 34;   // начало подписи
-
-  const rows = [
-    { kind: 'line', color: RED, width: 3, text: 'ПРГР 2027 г.' },
-    { kind: 'line', color: BLACK, width: 3, text: 'Фактическое положение карьера' },
-    { kind: 'well', color: BLUE, width: 7, text: 'Фактическое положение скважины' },
-    { kind: 'well', color: RED, width: 7, text: 'Проектное положение скважины' },
-  ];
-
-  g.font = '28px system-ui, sans-serif';
-  g.textAlign = 'left';
-  g.textBaseline = 'middle';
-
-  rows.forEach((r, i) => {
-    const cy = rowsTop + rowH * (i + 0.5);
-    g.strokeStyle = r.color;
-    g.lineWidth = r.width;
-    g.lineCap = r.kind === 'well' ? 'round' : 'butt';
-
-    if (r.kind === 'line') {
-      // Тонкая горизонтальная линия поверхности.
-      g.beginPath();
-      g.moveTo(sx, cy);
-      g.lineTo(sx + sw, cy);
-      g.stroke();
-    } else {
-      // Наклонный ствол скважины: устье сверху-слева, забой снизу-справа.
-      const x0 = sx + 26, y0 = cy - 22;
-      const x1 = sx + sw - 26, y1 = cy + 22;
-      g.beginPath();
-      g.moveTo(x0, y0);
-      g.lineTo(x1, y1);
-      g.stroke();
-      // Точка устья.
-      g.fillStyle = r.color;
-      g.beginPath();
-      g.arc(x0, y0, 7, 0, Math.PI * 2);
-      g.fill();
-    }
-
-    g.fillStyle = BLACK;
-    g.fillText(r.text, tx, cy);
-  });
-
-  g.restore();
-}
-
 // ── Скачивание файлов ────────────────────────────────────────────────────────
 // PDF собирается общим многостраничным генератором canvasesToPdfBlob
 // из js/ui/planExport.js (импортируется выше).
@@ -364,6 +259,8 @@ export function createSectionModal({ state, renderPlanSheet }) {
   const inpAuthor = document.getElementById('sectionAuthor');
   const chkPlan = document.getElementById('sectionExportPlan');
   const selPlanOrientation = document.getElementById('sectionPlanOrientation');
+  const inpPlanScale = document.getElementById('sectionPlanScale');
+  const inpSectionScale = document.getElementById('sectionSectionScale');
   const selExportFormat = document.getElementById('sectionExportFormat');
   const wellsGrid = document.getElementById('sectionWellsGrid');
   const btnWellsAll = document.getElementById('sectionWellsAll');
@@ -2163,44 +2060,38 @@ export function createSectionModal({ state, renderPlanSheet }) {
 
   // ── Экспорт: лист А4 (книжная ориентация) под печать ──
   /**
-   * Отрисовка листа А4 в offscreen-canvas: рамка, разрез, легенда,
-   * строка «Выполнил». Возвращает готовый canvas 1654×2339.
-   * signatureCanvas — необязательный canvas подписи (для пакетного PDF в итерации 3).
+   * Отрисовка листа А4 в offscreen-canvas: рамка по ГОСТ, разрез,
+   * нижний блок (условные обозначения + основная надпись). Возвращает
+   * готовый canvas 1654×2339.
+   * scaleDenom — знаменатель точного масштаба 1:M (по умолчанию 1:100);
+   * signatureCanvas — необязательный canvas подписи (для пакетного PDF).
    */
-  function renderExportCanvas(author, signatureCanvas = null) {
+  function renderExportCanvas(author, signatureCanvas = null, scaleDenom = 100) {
     const out = document.createElement('canvas');
     out.width = A4_W;
     out.height = A4_H;
     const g = out.getContext('2d');
 
+    // Геометрия листа по ГОСТ: рамка 20/5/5/5 мм, нижний блок (легенда + штамп).
+    // Полоса легенды выше обычной — под сетку 2×2 из четырёх пунктов.
+    const L = gostSheetLayout(A4_SHEET, { legendHmm: SECTION_LEGEND_H_MM });
+    const pxPerMm = L.pxPerMm;
+
+    // Точный масштаб листа: pxPerMeter = (1000 / M) * pxPerMm — единый по X и Y.
+    const pxPerMeter = (1000 / Math.max(1, scaleDenom)) * pxPerMm;
+
     // Лист: чисто белый фон независимо от темы интерфейса.
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, A4_W, A4_H);
 
-    // Чертёжная рамка по периметру (слева — поле под подшивку).
-    const fx = SHEET_MARGIN.left;
-    const fy = SHEET_MARGIN.top;
-    const fw = A4_W - SHEET_MARGIN.left - SHEET_MARGIN.right;
-    const fh = A4_H - SHEET_MARGIN.top - SHEET_MARGIN.bottom;
-    g.strokeStyle = '#000000';
-    g.lineWidth = 2;
-    g.strokeRect(fx, fy, fw, fh);
+    // Чертёжная рамка по ГОСТ: 20 мм слева, по 5 мм с остальных сторон.
+    drawGostFrame(g, L);
 
-    // Границы рамки и нижняя полоса подписи.
-    const frameLeft = fx;
-    const frameRight = fx + fw;
-    const frameBottom = fy + fh;
-
-    // Блок легенды поднят на ~3.5 см (280 px) от строки «Выполнил».
-    const legendBottom = frameBottom - 360;
-    const legendY = legendBottom - LEGEND_H;
-
-    // Область разреза — верхняя часть рамки; снизу оставлено место под легенду
-    // и нижнюю полосу подписи исполнителя (20 px зазор над легендой).
-    const areaX = fx;
-    const areaY = fy;
-    const areaW = fw;
-    const areaH = legendY - 20 - fy;
+    // Область разреза — строго над нижним блоком (легенда + штамп).
+    const areaX = L.drawRect.x;
+    const areaY = L.drawRect.y;
+    const areaW = L.drawRect.w;
+    const areaH = L.drawRect.h;
 
     if (scene) {
       // Авто-фокус по рабочей зоне скважины: bbox собираем только по ключевым
@@ -2258,16 +2149,12 @@ export function createSectionModal({ state, renderPlanSheet }) {
         const K = 2.5;
         const lw = areaW / K;
         const lh = areaH / K;
-        // Масштаб осей строго 1:1 — вписываем bbox в логическую область.
-        const L = Math.min(
-          lw / Math.max(1e-6, boxMaxS - boxMinS),
-          lh / Math.max(1e-6, boxMaxZ - boxMinZ)
-        );
-
+        // Единый масштаб по X и Y: pxPerMeter переводим в логические пиксели.
+        // Кадр центрируется по скважине и рабочему уступу (bbox ключевых точек).
         const camExp = {
           s: (boxMinS + boxMaxS) / 2,
           z: (boxMinZ + boxMaxZ) / 2,
-          scale: L,
+          scale: pxPerMeter / K,
         };
 
         g.save();
@@ -2284,61 +2171,28 @@ export function createSectionModal({ state, renderPlanSheet }) {
       }
     }
 
-    // Заголовок блока в верхней левой части рамки. Номер скважины в шапке
-    // листа не выводится, поэтому добавляем его к подписи блока.
+    // Полоса «Условные обозначения» — верхняя часть нижнего блока.
+    // Четыре пункта в две строки по два: линии ПРГР и факт. карьера сверху,
+    // факт. и проект. скважины — снизу.
+    drawGostLegendGrid(g, L.frameLeft, L.legendTop, L.frameRight - L.frameLeft, L.legendH, pxPerMm, [
+      { kind: 'line', color: '#e11d48', text: 'ПРГР 2027 г.' },
+      { kind: 'line', color: '#000000', text: 'Фактическое положение карьера' },
+      { kind: 'well', color: '#2563eb', text: 'Фактическое положение скважины' },
+      { kind: 'well', color: '#e11d48', text: 'Проектное положение скважины' },
+    ]);
+
+    // Основная надпись (штамп) — нижняя часть нижнего блока.
+    const wNum = scene && scene.well && scene.well.num != null && scene.well.num !== ''
+      ? String(scene.well.num) : '';
     const bName = blockName();
-    if (bName) {
-      const wNum = scene && scene.well && scene.well.num != null && scene.well.num !== ''
-        ? String(scene.well.num) : '';
-      const title = wNum ? `Блок: ${bName} · Скв. ${wNum}` : `Блок: ${bName}`;
-      drawSheetTitle(g, fx + 24, fy + 36, title);
-    }
-
-    // Блок условных обозначений — в нижнем левом углу внутри рамки.
-    drawLegend(g, fx, legendY, LEGEND_W, LEGEND_H);
-
-    // Строка подписи исполнителя в нижней полосе, внутри основной рамки.
-    // Полужирный крупный шрифт, растянутый на всю ширину рамки.
-    const padX = 30;
-    const signY = frameBottom - 30;
-
-    g.save();
-    g.fillStyle = '#000000';
-    g.strokeStyle = '#000000';
-    g.font = '600 34px sans-serif';
-    g.textBaseline = 'alphabetic';
-
-    const signLabel = 'Выполнил: уч. маркшейдер';
-    const authorText = author.trim();
-
-    // Слева — подпись «Выполнил: уч. маркшейдер».
-    g.textAlign = 'left';
-    g.fillText(signLabel, frameLeft + padX, signY);
-    const labelW = g.measureText(signLabel).width;
-
-    // Справа — фамилия И.О. исполнителя (если введена).
-    let authorW = 0;
-    if (authorText) {
-      g.textAlign = 'right';
-      g.fillText(authorText, frameRight - padX, signY);
-      authorW = g.measureText(authorText).width;
-    }
-
-    // Горизонтальная линия для подписи по центру между текстами.
-    const xStart = frameLeft + padX + labelW + 24;
-    const xEnd = authorText
-      ? (frameRight - padX - authorW - 24)
-      : (frameRight - padX);
-    const yLine = signY + 4;
-    g.lineWidth = 2;
-    g.beginPath();
-    g.moveTo(xStart, yLine);
-    g.lineTo(xEnd, yLine);
-    g.stroke();
-
-    // Рукописная подпись поверх линии (если пользователь что-то нарисовал).
-    drawSignatureImage(g, signatureCanvas, xStart, xEnd, yLine);
-    g.restore();
+    drawGostStamp(g, L, {
+      author,
+      signatureCanvas,
+      title: wNum ? `Разрез по скв. ${wNum}` : 'Разрез по скважине',
+      subtitle: bName ? `Блок: ${bName}` : '',
+      scaleText: `1:${scaleDenom}`,
+      sheetText: '1',
+    });
 
     return out;
   }
@@ -2408,8 +2262,12 @@ export function createSectionModal({ state, renderPlanSheet }) {
   function openExportModal() {
     if (!ctx) return;
     if (inpAuthor) inpAuthor.value = localStorage.getItem('section_export_author') || '';
-    if (chkPlan) chkPlan.checked = false;
+    // «План блока» отмечен по умолчанию при каждом открытии окна экспорта.
+    if (chkPlan) chkPlan.checked = true;
     if (selPlanOrientation) selPlanOrientation.value = 'landscape';
+    // Масштабы по умолчанию: план 1:500, разрезы 1:100.
+    if (inpPlanScale) inpPlanScale.value = '500';
+    if (inpSectionScale) inpSectionScale.value = '100';
     if (selExportFormat) selExportFormat.value = 'auto';
     setExportStatus('');
     renderWellsGrid();
@@ -2423,14 +2281,14 @@ export function createSectionModal({ state, renderPlanSheet }) {
   }
 
   /**
-   * Лист разреза для произвольной скважины стринга.
+   * Лист разреза для произвольной скважины стринга в заданном масштабе 1:M.
    * Временно переключает сцену, затем возвращает экран к прежней скважине.
    */
-  function renderSheetForWell(wellIndex, author, signatureCanvas) {
+  function renderSheetForWell(wellIndex, author, signatureCanvas, scaleDenom) {
     const prev = selWell.selectedIndex;
     selWell.selectedIndex = wellIndex;
     buildScene();
-    const out = renderExportCanvas(author, signatureCanvas);
+    const out = renderExportCanvas(author, signatureCanvas, scaleDenom);
     // Возвращаем экран к той скважине, которую пользователь смотрел.
     selWell.selectedIndex = prev;
     buildScene();
@@ -2457,22 +2315,28 @@ export function createSectionModal({ state, renderPlanSheet }) {
     const sig = signaturePad.getCanvas();
     const pages = [];
 
-    // 1. План блока — первым листом.
-    if (wantPlan && typeof renderPlanSheet === 'function') {
+    // Точные масштабы листов: план и разрезы задаются отдельно (1:M).
+    const planScale = Math.max(50, num(inpPlanScale && inpPlanScale.value) || 500);
+    const sectionScale = Math.max(50, num(inpSectionScale && inpSectionScale.value) || 100);
+
+    // 1. План блока — первым листом (при нехватке кадра — несколькими листами).
+    if (wantPlan) {
       const orientation = selPlanOrientation && selPlanOrientation.value === 'portrait'
         ? 'portrait' : 'landscape';
-      const canvas = renderPlanSheet({
-        orientation,
-        areaMode: 'all',
-        author,
-        signatureCanvas: sig,
-      });
-      if (canvas) pages.push({ canvas, isLandscape: orientation === 'landscape' });
+
+      // renderPlanSheets возвращает массив: 1 лист либо последовательные части.
+      const sheets = typeof renderPlanSheets === 'function'
+        ? renderPlanSheets({ orientation, scaleDenom: planScale, author, signatureCanvas: sig })
+        : [];
+
+      for (const canvas of sheets) {
+        if (canvas) pages.push({ canvas, isLandscape: orientation === 'landscape' });
+      }
     }
 
-    // 2. Разрезы выбранных скважин — в порядке номеров.
+    // 2. Разрезы выбранных скважин — в порядке номеров, в общем масштабе.
     for (const idx of wellIdx) {
-      const canvas = renderSheetForWell(idx, author, sig);
+      const canvas = renderSheetForWell(idx, author, sig, sectionScale);
       if (canvas) pages.push({ canvas, isLandscape: false });
     }
 

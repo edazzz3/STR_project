@@ -5,21 +5,75 @@ import { STYLES } from '../parsers/strParser.js';
 import { loadSurvey } from '../surveyStore.js';
 
 // ── Лист А4 (200 DPI) ────────────────────────────────────────────────────────
+// Размеры листа в пикселях и в миллиметрах: миллиметры нужны для точного
+// пересчёта масштаба 1:M (pxPerMm = ширина листа в px / ширина в мм).
 const SHEETS = {
-  portrait: { w: 1654, h: 2339 },
-  landscape: { w: 2339, h: 1654 },
+  portrait: { w: 1654, h: 2339, mmW: 210, mmH: 297 },
+  landscape: { w: 2339, h: 1654, mmW: 297, mmH: 210 },
 };
 
-// Поля чертёжной рамки: слева больше — под подшивку листа.
-const MARGIN = { left: 120, top: 50, right: 50, bottom: 50 };
+// Поля чертёжной рамки по ГОСТ 2.301: слева 20 мм (под подшивку листа),
+// сверху, справа и снизу — по 5 мм. Перевод в пиксели — через pxPerMm листа.
+const MARGIN_MM = { left: 20, top: 5, right: 5, bottom: 5 };
+
+// Толщина линии чертёжной рамки, мм (ГОСТ 2.303: толстая основная ~0.6–0.7).
+const FRAME_LINE_MM = 0.65;
+
+// Нижний блок листа: полоса «Условные обозначения» и основная надпись (штамп).
+const LEGEND_H_MM = 9;   // высота полосы условных обозначений
+const STAMP_H_MM = 19;   // высота основной надписи (штампа)
 
 // Фиксированное увеличение логического рендера: шрифты и линии чётче на печати.
 const K = 2.2;
 
-// Нижняя полоса листа: под строку «Выполнил» и блок легенды.
-const SIGN_BAND = 95;     // план обрезается на frameBottom − 95
-const LEGEND_GAP = 110;   // нижний край легенды — frameBottom − 110
-const LEGEND_H = 44 + 50 + 3 * 44;   // высота блока «Условные обозначения»
+/**
+ * Пикселей на метр при масштабе 1:scaleDenom.
+ * pxPerMm = ширина листа в px / ширина листа в мм;
+ * pxPerMeter = (1000 / M) * pxPerMm — единый масштаб по X и Y.
+ */
+function pxPerMeterFor(sheet, scaleDenom) {
+  const denom = Math.max(1, Number(scaleDenom) || 500);
+  const pxPerMm = sheet.w / sheet.mmW;
+  return (1000 / denom) * pxPerMm;
+}
+
+/** Камера точного масштаба: центр (cx, cy) в метрах, s — логических px на метр. */
+function scaleCamera(cx, cy, pxPerMeter) {
+  return { cx, cy, s: pxPerMeter / K };
+}
+
+/**
+ * Геометрия листа в листовых пикселях: рамка по ГОСТ, нижний блок
+ * (условные обозначения + штамп) и область чертежа над ним.
+ * Область чертежа (drawRect) ограничена строго сверху от нижнего блока —
+ * линии и подписи скважин никогда не заходят на легенду и штамп.
+ *
+ * opts.legendHmm — высота полосы условных обозначений в мм (по умолчанию
+ * LEGEND_H_MM); лист разреза передаёт увеличенную высоту под сетку 2×2.
+ */
+export function gostSheetLayout(sheet, opts = {}) {
+  const pxPerMm = sheet.w / sheet.mmW;
+  const frameLeft = MARGIN_MM.left * pxPerMm;
+  const frameTop = MARGIN_MM.top * pxPerMm;
+  const frameRight = sheet.w - MARGIN_MM.right * pxPerMm;
+  const frameBottom = sheet.h - MARGIN_MM.bottom * pxPerMm;
+
+  const stampH = STAMP_H_MM * pxPerMm;
+  const legendH = (opts.legendHmm || LEGEND_H_MM) * pxPerMm;
+  const stampTop = frameBottom - stampH;
+  const legendTop = stampTop - legendH;
+
+  const drawRect = {
+    x: frameLeft,
+    y: frameTop,
+    w: frameRight - frameLeft,
+    h: Math.max(10, legendTop - frameTop),
+  };
+  return {
+    pxPerMm, frameLeft, frameTop, frameRight, frameBottom,
+    stampTop, stampH, legendTop, legendH, drawRect,
+  };
+}
 
 const BLACK = '#000000';
 const WHITE = '#ffffff';
@@ -245,34 +299,129 @@ function collectAllBounds() {
 }
 
 /**
- * Камера «Весь блок»: вписываем габарит скважин в логическую область 1:1.
- * Снизу добавляем запас под блок «Условные обозначения», который перекрывает
- * нижнюю полосу плана, — иначе крайние нижние скважины уйдут под рамку.
+ * Камера по произвольному габариту: вписываем bbox в логическую область 1:1.
+ * Север всегда сверху: ось Y мира направлена вверх, поворота нет.
+ * Используется только в режиме «вписать габарит» (без точного масштаба).
  */
-function blockCamera(area) {
-  const b = collectWellBounds() || collectAllBounds();
+function cameraForBounds(b, area) {
   if (!b) return null;
 
   const lw = area.w / K;
   const lh = area.h / K;
+  const rangeX = Math.max(1e-6, b.maxX - b.minX);
+  const rangeY = Math.max(1e-6, b.maxY - b.minY);
+  const s = Math.min(lw / rangeX, lh / rangeY);
 
-  // Перекрытие плана легендой в листовых пикселях → в логических.
-  // План обрезан на frameBottom − SIGN_BAND, верх легенды — frameBottom − LEGEND_GAP − LEGEND_H.
-  const overlapSheet = Math.max(0, LEGEND_GAP + LEGEND_H - SIGN_BAND);
-  const overlapLogical = Math.min(lh * 0.35, overlapSheet / K);
+  return { cx: (b.minX + b.maxX) / 2, cy: (b.minY + b.maxY) / 2, s };
+}
 
-  // Запас снизу зависит от масштаба, а масштаб — от запаса: две итерации
-  // дают устойчивое решение (сходится быстро, т.к. поправка мала).
-  let minY = b.minY;
-  let s = 1;
-  for (let k = 0; k < 2; k++) {
-    const rangeX = Math.max(1e-6, b.maxX - b.minX);
-    const rangeY = Math.max(1e-6, b.maxY - minY);
-    s = Math.min(lw / rangeX, lh / rangeY);
-    minY = b.minY - overlapLogical / Math.max(1e-6, s);
+/** Камера «Весь блок»: габарит всех видимых скважин. */
+function blockCamera(area) {
+  return cameraForBounds(collectWellBounds() || collectAllBounds(), area);
+}
+
+// ── Разбивка плана на последовательные листы ─────────────────────────────────
+
+/**
+ * Упорядоченный список скважин контурного ряда текущего блока.
+ * Порядок — как в .str: слои → стринги → точки. Дубликаты (одна и та же
+ * точка в разных группах) отбрасываются по ссылке на объект.
+ */
+function collectWells() {
+  const out = [];
+  const seen = new Set();
+  for (const L of visibleDataLayers()) {
+    for (const gr of L.groups) {
+      if (isStreamHidden(gr, L)) continue;
+      for (const i of gr.idx) {
+        const p = L.pts[i];
+        if (!p || !p.drill) continue;
+        if (seen.has(p)) continue;
+        seen.add(p);
+        out.push(p);
+      }
+    }
   }
+  return out;
+}
 
-  return { cx: (b.minX + b.maxX) / 2, cy: (minY + b.maxY) / 2, s };
+/**
+ * Габарит участка ряда скважин [a..b] по устьям и забоям (без отступа).
+ * Возвращает null, если точек нет.
+ */
+function wellsBox(wells, a, b) {
+  const box = makeBox();
+  for (let i = a; i <= b; i++) {
+    const p = wells[i];
+    if (!p) continue;
+    box.add(p.x, p.y);
+    if (p.drill && p.drill.end) box.add(p.drill.end.x, p.drill.end.y);
+  }
+  return box.valid() ? box : null;
+}
+
+/**
+ * Автоматическая разбивка плана на листы по точному масштабу.
+ * Север всегда строго сверху (поворота нет).
+ *
+ * Если весь ряд скважин с отступом по краям (10% кадра, но не меньше 5 м)
+ * помещается в один кадр viewW × viewH — рендерится один лист.
+ * Иначе листы формируются последовательно вдоль ряда: берём первую
+ * непоказанную скважину и набираем максимальное число подряд идущих, чей
+ * габарит влезает в кадр; следующий лист начинается с нахлёстом 1–2 скважины.
+ */
+function planSheetsByScale(wells, viewW, viewH) {
+  const n = wells.length;
+  if (!n) return [{ start: 0, end: -1 }];
+
+  const padX = Math.max(viewW * 0.1, 5);
+  const padY = Math.max(viewH * 0.1, 5);
+
+  /** Влезает ли участок [a..b] в кадр с учётом запаса по краям. */
+  const fits = (a, b) => {
+    const bx = wellsBox(wells, a, b);
+    if (!bx) return true;
+    return (bx.maxX - bx.minX) + padX * 2 <= viewW
+        && (bx.maxY - bx.minY) + padY * 2 <= viewH;
+  };
+
+  // Весь ряд в один кадр — один лист.
+  if (fits(0, n - 1)) return [{ start: 0, end: n - 1 }];
+
+  const segs = [];
+  let start = 0;
+  while (start < n) {
+    let end = start;
+    while (end + 1 < n && fits(start, end + 1)) end++;
+    segs.push({ start, end });
+    if (end >= n - 1) break;
+    // Нахлёст 1–2 скважины на стыке листов (не больше длины участка).
+    const overlap = Math.min(2, end - start);
+    start = Math.max(start + 1, end + 1 - overlap);
+  }
+  return segs;
+}
+
+/**
+ * Габарит участка: устья и забои его скважин плюс отступ 18% от размера
+ * участка, но не меньше 8 м — чтобы в кадр попали соседние бровки и все
+ * подписи глубин/углов.
+ */
+function segmentBounds(wells, seg) {
+  const box = makeBox();
+  for (let i = seg.start; i <= seg.end; i++) {
+    const p = wells[i];
+    if (!p) continue;
+    box.add(p.x, p.y);
+    if (p.drill && p.drill.end) box.add(p.drill.end.x, p.drill.end.y);
+  }
+  if (!box.valid()) return null;
+
+  const pad = Math.max(Math.max(box.maxX - box.minX, box.maxY - box.minY) * 0.18, 8);
+  return {
+    minX: box.minX - pad, maxX: box.maxX + pad,
+    minY: box.minY - pad, maxY: box.maxY + pad,
+  };
 }
 
 /** Камера «Текущий вид»: центр и охват берём с экрана плана (2D). */
@@ -554,141 +703,455 @@ function drawPlan(g, area, cam) {
   g.restore();
 }
 
-// ── Легенда и строка «Выполнил» ──────────────────────────────────────────────
+// ── Нижний блок листа: условные обозначения и основная надпись ───────────────
+
+/** Дата в формате ДД.ММ.ГГГГ. */
+function formatDate(d) {
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  return `${dd}.${mm}.${d.getFullYear()}`;
+}
 
 /**
- * Блок «Условные обозначения»: белая непрозрачная подложка в левом нижнем
- * углу рамки, чтобы план под ним не просвечивал.
- * Ровно три строки: проектная глубина, фактическая глубина, фактический угол.
+ * Разбор строки исполнителя на должность и ФИО.
+ * Поддерживаются оба привычных варианта: «должность, Фамилия И.О.» и
+ * «уч. маркшейдер Фамилия И.О.» (ФИО — последние 2–3 слова с заглавной буквы).
  */
-function drawLegend(g, x, y, w, h) {
-  const PAD = 22;
+function splitAuthor(author) {
+  const s = String(author || '').trim();
+  if (!s) return { position: '', name: '' };
+
+  // Явное разделение запятой: «должность, ФИО».
+  const comma = s.indexOf(',');
+  if (comma > 0) {
+    return { position: s.slice(0, comma).trim(), name: s.slice(comma + 1).trim() };
+  }
+
+  // Иначе ФИО — хвост из 2–3 слов, каждое с заглавной буквы (или инициалы).
+  const words = s.split(/\s+/);
+  const isNameWord = w => /^[А-ЯЁA-Z]/.test(w);
+  let cut = words.length;
+  while (cut > 0 && words.length - cut < 3 && isNameWord(words[cut - 1])) cut--;
+  if (words.length - cut >= 2) {
+    return {
+      position: words.slice(0, cut).join(' ').trim(),
+      name: words.slice(cut).join(' ').trim(),
+    };
+  }
+  // Одно слово с заглавной буквы — это фамилия, иначе вся строка — должность.
+  if (words.length === 1 && isNameWord(words[0])) return { position: '', name: s };
+  return { position: s, name: '' };
+}
+
+/** Подбор кегля: уменьшает шрифт, пока текст не влезет в maxW. */
+function fitFont(g, text, maxW, basePx, weight = 'bold') {
+  let size = Math.max(8, Math.round(basePx));
+  g.font = `${weight} ${size}px sans-serif`;
+  while (size > 8 && g.measureText(text).width > maxW) {
+    size -= 1;
+    g.font = `${weight} ${size}px sans-serif`;
+  }
+  return size;
+}
+
+/**
+ * Чертёжная рамка листа по ГОСТ 2.301: 20 мм слева, по 5 мм с других сторон.
+ * Толщина линии — толстая основная (~0.65 мм).
+ */
+export function drawGostFrame(g, layout) {
+  g.save();
+  g.strokeStyle = BLACK;
+  g.lineWidth = FRAME_LINE_MM * layout.pxPerMm;
+  g.strokeRect(
+    layout.frameLeft, layout.frameTop,
+    layout.frameRight - layout.frameLeft,
+    layout.frameBottom - layout.frameTop
+  );
+  g.restore();
+}
+
+/**
+ * Один пункт условных обозначений: графический образец (или цветной текст)
+ * и подпись. Возвращает занятую ширину в пикселях.
+ */
+function drawLegendItem(g, x, cy, sampleW, textSize, pxPerMm, it) {
+  let cx = x;
+
+  if (it.kind === 'line' || it.kind === 'well') {
+    // Толщина линии у всех пунктов одинаковая — как у линии «ПРГР 2027 г.»:
+    // стволы скважин в условных обозначениях не должны быть толще линий ПРГР.
+    g.strokeStyle = it.color;
+    g.lineWidth = 0.45 * pxPerMm;
+    g.lineCap = it.kind === 'well' ? 'round' : 'butt';
+    if (it.kind === 'line') {
+      g.beginPath();
+      g.moveTo(cx, cy);
+      g.lineTo(cx + sampleW, cy);
+      g.stroke();
+    } else {
+      // Наклонный ствол скважины: устье сверху-слева, забой снизу-справа.
+      const x0 = cx + 1.2 * pxPerMm, y0 = cy - 2.2 * pxPerMm;
+      const x1 = cx + sampleW - 1.2 * pxPerMm, y1 = cy + 2.2 * pxPerMm;
+      g.beginPath();
+      g.moveTo(x0, y0);
+      g.lineTo(x1, y1);
+      g.stroke();
+      // Устье — аккуратная точка, соразмерная тонкой линии (не громоздкая).
+      g.fillStyle = it.color;
+      g.beginPath();
+      g.arc(x0, y0, 0.5 * pxPerMm, 0, Math.PI * 2);
+      g.fill();
+    }
+    cx += sampleW + 1.5 * pxPerMm;
+  } else {
+    g.font = `bold ${textSize}px sans-serif`;
+    g.fillStyle = it.color;
+    g.fillText(it.sample, cx, cy);
+    cx += g.measureText(it.sample).width + 1.2 * pxPerMm;
+  }
+
+  g.font = `${textSize}px sans-serif`;
+  g.fillStyle = BLACK;
+  g.fillText(it.text, cx, cy);
+  cx += g.measureText(it.text).width;
+
+  return cx - x;
+}
+
+/**
+ * Полоса «Условные обозначения» в одну строку — верхняя часть нижнего блока.
+ * items: [{ kind:'text'|'line'|'well', color, sample?, text }].
+ * Рисуется в листовых пикселях; область чертежа обрезана строго выше полосы.
+ */
+export function drawGostLegend(g, x, y, w, h, pxPerMm, items) {
+  const PAD = 3 * pxPerMm;
+  const sampleW = 9 * pxPerMm;      // длина графического образца
+  const textSize = Math.round(2.6 * pxPerMm);
+
   g.save();
 
-  // Белая заливка — план под легендой не виден.
+  // Белая подложка и чёткая рамка полосы (она же разделитель с чертежом).
   g.fillStyle = WHITE;
   g.fillRect(x, y, w, h);
-
   g.strokeStyle = BLACK;
-  g.lineWidth = 2;
+  g.lineWidth = 0.35 * pxPerMm;
   g.strokeRect(x, y, w, h);
 
-  g.fillStyle = BLACK;
-  g.font = 'bold 30px sans-serif';
+  const cy = y + h / 2;
+  g.textBaseline = 'middle';
   g.textAlign = 'left';
-  g.textBaseline = 'alphabetic';
-  g.fillText('Условные обозначения', x + PAD, y + PAD + 26);
 
-  const titleBottom = y + PAD + 26 + 14;
-  g.lineWidth = 1;
-  g.beginPath();
-  g.moveTo(x + PAD, titleBottom);
-  g.lineTo(x + w - PAD, titleBottom);
-  g.stroke();
+  // Заголовок полосы.
+  g.fillStyle = BLACK;
+  g.font = `bold ${Math.round(2.9 * pxPerMm)}px sans-serif`;
+  const title = 'Условные обозначения:';
+  g.fillText(title, x + PAD, cy);
+  let cx = x + PAD + g.measureText(title).width + 3.5 * pxPerMm;
 
-  // Три строки: образец цифр слева, пояснение справа.
-  const rows = [
-    { sample: '9.3', color: RED, text: 'Проектная глубина скважины' },
-    { sample: '8.0', color: BLUE, text: 'Фактическая глубина скважины' },
-    { sample: '74°', color: BLACK, text: 'Фактический угол скважины' },
-  ];
+  for (const it of items) {
+    cx += drawLegendItem(g, cx, cy, sampleW, textSize, pxPerMm, it) + 4 * pxPerMm;
+  }
 
-  const rowsTop = titleBottom + 10;
-  const rowH = (y + h - PAD - rowsTop) / rows.length;
-  const sx = x + PAD;
-  const sw = 120;
-  const tx = sx + sw + 30;
+  g.restore();
+}
+
+/**
+ * Полоса «Условные обозначения» в две строки (сетка 2×2) — для листа разреза.
+ * Заголовок слева, пункты — в две колонки справа от него; порядок items
+ * читается построчно: 1, 2 — верхняя строка, 3, 4 — нижняя.
+ */
+export function drawGostLegendGrid(g, x, y, w, h, pxPerMm, items) {
+  const PAD = 3 * pxPerMm;
+  const sampleW = 9 * pxPerMm;
+  const textSize = Math.round(2.6 * pxPerMm);
+  const rowGap = 1.2 * pxPerMm;
+  const COLS = 2;
+
+  g.save();
+
+  // Белая подложка и чёткая рамка полосы (она же разделитель с чертежом).
+  g.fillStyle = WHITE;
+  g.fillRect(x, y, w, h);
+  g.strokeStyle = BLACK;
+  g.lineWidth = 0.35 * pxPerMm;
+  g.strokeRect(x, y, w, h);
 
   g.textBaseline = 'middle';
+  g.textAlign = 'left';
 
-  rows.forEach((r, i) => {
-    const cy = rowsTop + rowH * (i + 0.5);
+  // Заголовок полосы — по центру левой части.
+  g.fillStyle = BLACK;
+  g.font = `bold ${Math.round(2.9 * pxPerMm)}px sans-serif`;
+  const title = 'Условные обозначения:';
+  g.fillText(title, x + PAD, y + h / 2);
 
-    // Образец — полужирные цифры в цвете строки.
-    g.font = 'bold 26px sans-serif';
-    g.textAlign = 'left';
-    g.fillStyle = r.color;
-    g.fillText(r.sample, sx, cy);
+  // Сетка 2×2 справа от заголовка.
+  const gridX = x + PAD + g.measureText(title).width + 4 * pxPerMm;
+  const gridW = Math.max(10, x + w - PAD - gridX);
+  const colW = gridW / COLS;
+  const rows = Math.max(1, Math.ceil(items.length / COLS));
+  const rowH = (h - rowGap * (rows - 1)) / rows;
 
-    // Пояснение — чёрным, обычным начертанием.
-    g.font = '26px sans-serif';
-    g.fillStyle = BLACK;
-    g.fillText(r.text, tx, cy);
+  items.forEach((it, i) => {
+    const col = i % COLS;
+    const row = Math.floor(i / COLS);
+    const cx = gridX + colW * col;
+    const cy = y + rowH * (row + 0.5) + rowGap * row;
+    drawLegendItem(g, cx, cy, sampleW, textSize, pxPerMm, it);
   });
 
   g.restore();
 }
 
 /**
- * Заголовок «Блок: <название>» в верхней левой части чертёжной рамки.
- * Чёрный полужирный шрифт с плотной белой обводкой (lineWidth = 4) — текст
- * читается даже поверх линий контура карьера.
+ * Левая секция штампа: заголовок «Выполнил» сверху слева, а ниже — должность,
+ * линия подписи и фамилия строго на одной горизонтали (вровень с линией):
+ *   уч. маркшейдер  ________________  Азнабаев Э.А.
  */
-function drawBlockTitle(g, x, y, name) {
-  const text = name ? `Блок: ${name}` : '';
-  if (!text) return;
+function drawStampAuthor(g, x, y, w, h, pxPerMm, author, signatureCanvas) {
+  const pad = 2.5 * pxPerMm;
+  const { position, name } = splitAuthor(author);
+
   g.save();
-  g.font = 'bold 30px sans-serif';
-  g.textAlign = 'left';
-  g.textBaseline = 'top';
-  g.lineJoin = 'round';
-  g.lineWidth = 4;
-  g.strokeStyle = WHITE;
-  g.strokeText(text, x, y);
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+
   g.fillStyle = BLACK;
-  g.fillText(text, x, y);
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+
+  // Заголовок «Выполнил» — сверху слева.
+  g.font = `bold ${Math.round(2.9 * pxPerMm)}px sans-serif`;
+  g.fillText('Выполнил', x + pad, y + 4.6 * pxPerMm);
+
+  // Нижняя строка штампа: должность, линия подписи и фамилия на одной линии.
+  const yLine = y + h - 4.2 * pxPerMm;
+  const role = position || 'уч. маркшейдер';
+  const gap = 1.5 * pxPerMm;   // отступ между текстом и линией подписи
+
+  g.font = `${Math.round(2.6 * pxPerMm)}px sans-serif`;
+  const roleW = g.measureText(role).width;
+  const nameW = name ? g.measureText(name).width : 0;
+
+  // Начало линии — сразу после должности, конец — перед фамилией.
+  const lineStartX = x + pad + roleW + gap;
+  const surnameX = x + w - pad - nameW;   // левый край фамилии
+  const lineEndX = Math.max(lineStartX + 2 * pxPerMm, surnameX - gap);
+
+  // Должность — слева, базовой линией на линии подписи.
+  g.fillText(role, x + pad, yLine);
+
+  // Линия подписи между должностью и фамилией.
+  g.lineWidth = 0.3 * pxPerMm;
+  g.beginPath();
+  g.moveTo(lineStartX, yLine);
+  g.lineTo(lineEndX, yLine);
+  g.stroke();
+
+  // Фамилия — справа, вровень с линией подписи.
+  if (name) g.fillText(name, surnameX, yLine);
+
+  // Разовая рукописная подпись — по центру нового отрезка линии,
+  // чтобы не налезать ни на должность, ни на фамилию.
+  drawSignatureImage(g, signatureCanvas, lineStartX, lineEndX, yLine, h * 0.45);
+
+  g.restore();
+}
+
+/** Центральная секция штампа: название чертежа и блок. */
+function drawStampTitle(g, x, y, w, h, pxPerMm, title, subtitle) {
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+
+  g.fillStyle = BLACK;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  const cx = x + w / 2;
+  const maxW = w - 4 * pxPerMm;
+
+  if (title) {
+    fitFont(g, title, maxW, 3.4 * pxPerMm, 'bold');
+    g.fillText(title, cx, y + h * 0.34);
+  }
+  if (subtitle) {
+    fitFont(g, subtitle, maxW, 3.0 * pxPerMm, 'bold');
+    g.fillText(subtitle, cx, y + h * 0.68);
+  }
+
+  g.restore();
+}
+
+/** Правая секция штампа: мини-таблица «Масштаб / Лист / Дата». */
+function drawStampTable(g, x, y, w, h, pxPerMm, cols) {
+  const colW = w / cols.length;
+  const headH = h * 0.42;
+
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+
+  g.strokeStyle = BLACK;
+  g.lineWidth = 0.3 * pxPerMm;
+
+  // Горизонтальная линия между заголовками и значениями.
+  g.beginPath();
+  g.moveTo(x, y + headH);
+  g.lineTo(x + w, y + headH);
+  g.stroke();
+
+  // Вертикальные перегородки колонок.
+  g.beginPath();
+  for (let i = 1; i < cols.length; i++) {
+    g.moveTo(x + colW * i, y);
+    g.lineTo(x + colW * i, y + h);
+  }
+  g.stroke();
+
+  g.fillStyle = BLACK;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+
+  cols.forEach((c, i) => {
+    const cx = x + colW * (i + 0.5);
+    const maxW = colW - 1.5 * pxPerMm;
+
+    fitFont(g, c.head, maxW, 2.4 * pxPerMm, 'normal');
+    g.fillText(c.head, cx, y + headH * 0.5);
+
+    fitFont(g, c.value, maxW, 3.0 * pxPerMm, 'bold');
+    g.fillText(c.value, cx, y + headH + (h - headH) * 0.5);
+  });
+
   g.restore();
 }
 
 /**
- * Строка «Выполнил: уч. маркшейдер … Фамилия И.О.» в нижней полосе рамки.
- * signatureCanvas — необязательный canvas рукописной подписи (null — пустая линия).
+ * Основная надпись (штамп) по ГОСТ 2.104 — нижняя часть нижнего блока.
+ * Три секции: исполнитель (42%), название чертежа (36%) и мини-таблица (22%).
+ * opts: { author, signatureCanvas, title, subtitle, scaleText, sheetText, dateText }.
  */
-function drawSignature(g, frameLeft, frameRight, frameBottom, author, signatureCanvas) {
-  const padX = 30;
-  const signY = frameBottom - 30;
-  const authorText = (author || '').trim();
+export function drawGostStamp(g, layout, opts) {
+  const { pxPerMm, frameLeft, frameRight, stampTop, stampH } = layout;
+  const stampW = frameRight - frameLeft;
+  const stampBottom = stampTop + stampH;
 
   g.save();
-  g.fillStyle = BLACK;
+
+  // Белая подложка и внешний контур штампа.
+  g.fillStyle = WHITE;
+  g.fillRect(frameLeft, stampTop, stampW, stampH);
   g.strokeStyle = BLACK;
-  g.font = '600 34px sans-serif';
-  g.textBaseline = 'alphabetic';
+  g.lineWidth = 0.5 * pxPerMm;
+  g.strokeRect(frameLeft, stampTop, stampW, stampH);
 
-  const signLabel = 'Выполнил: уч. маркшейдер';
-  g.textAlign = 'left';
-  g.fillText(signLabel, frameLeft + padX, signY);
-  const labelW = g.measureText(signLabel).width;
+  // Вертикальные перегородки секций.
+  const wLeft = stampW * 0.42;
+  const wMid = stampW * 0.36;
+  const xMid = frameLeft + wLeft;
+  const xRight = xMid + wMid;
 
-  let authorW = 0;
-  if (authorText) {
-    g.textAlign = 'right';
-    g.fillText(authorText, frameRight - padX, signY);
-    authorW = g.measureText(authorText).width;
-  }
-
-  // Линия для подписи между текстами.
-  const xStart = frameLeft + padX + labelW + 24;
-  const xEnd = authorText ? (frameRight - padX - authorW - 24) : (frameRight - padX);
-  const yLine = signY + 4;
-  g.lineWidth = 2;
+  g.lineWidth = 0.35 * pxPerMm;
   g.beginPath();
-  g.moveTo(xStart, yLine);
-  g.lineTo(xEnd, yLine);
+  g.moveTo(xMid, stampTop); g.lineTo(xMid, stampBottom);
+  g.moveTo(xRight, stampTop); g.lineTo(xRight, stampBottom);
   g.stroke();
 
-  // Рукописная подпись поверх линии (если пользователь что-то нарисовал).
-  drawSignatureImage(g, signatureCanvas, xStart, xEnd, yLine);
+  drawStampAuthor(g, frameLeft, stampTop, wLeft, stampH, pxPerMm,
+    opts.author, opts.signatureCanvas);
+  drawStampTitle(g, xMid, stampTop, wMid, stampH, pxPerMm, opts.title, opts.subtitle);
+  drawStampTable(g, xRight, stampTop, frameRight - xRight, stampH, pxPerMm, [
+    { head: 'Масштаб', value: opts.scaleText || '—' },
+    { head: 'Лист', value: opts.sheetText || '1' },
+    { head: 'Дата', value: opts.dateText || formatDate(new Date()) },
+  ]);
+
+  g.restore();
+}
+
+/**
+ * Знак направления на север: вертикальная стрелка вверх и полужирная «С» над ней.
+ * Рисуется в правом верхнем углу поля чертежа с плотной белой обводкой —
+ * знак читается поверх любых линий бровок и контуров.
+ */
+function drawNorthArrow(g, layout) {
+  const { pxPerMm, frameRight, frameTop } = layout;
+  const pad = 9 * pxPerMm;            // отступ от правого и верхнего краёв рамки
+  const len = 15 * pxPerMm;           // длина стрелки
+  const headLen = 4.2 * pxPerMm;      // длина наконечника
+  const headHalf = 1.9 * pxPerMm;     // полуширина наконечника
+  const letterSize = 4.6 * pxPerMm;   // кегль буквы «С»
+
+  const x = frameRight - pad;
+  const yTip = frameTop + pad + letterSize + 2 * pxPerMm;
+  const yTail = yTip + len;
+
+  g.save();
+  g.lineJoin = 'round';
+  g.lineCap = 'round';
+
+  // Белая обводка под древком стрелки.
+  g.strokeStyle = WHITE;
+  g.lineWidth = 1.6 * pxPerMm;
+  g.beginPath();
+  g.moveTo(x, yTail);
+  g.lineTo(x, yTip);
+  g.stroke();
+
+  // Чёрное древко.
+  g.strokeStyle = BLACK;
+  g.lineWidth = 0.5 * pxPerMm;
+  g.beginPath();
+  g.moveTo(x, yTail);
+  g.lineTo(x, yTip);
+  g.stroke();
+
+  // Наконечник: залитый клин с белой обводкой.
+  const head = () => {
+    g.beginPath();
+    g.moveTo(x, yTip);
+    g.lineTo(x - headHalf, yTip + headLen);
+    g.lineTo(x + headHalf, yTip + headLen);
+    g.closePath();
+  };
+  head();
+  g.strokeStyle = WHITE;
+  g.lineWidth = 1.6 * pxPerMm;
+  g.stroke();
+  head();
+  g.fillStyle = BLACK;
+  g.fill();
+
+  // Буква «С» над стрелкой.
+  g.font = `bold ${Math.round(letterSize)}px sans-serif`;
+  g.textAlign = 'center';
+  g.textBaseline = 'alphabetic';
+  const letterY = yTip - 1.6 * pxPerMm;
+  g.strokeStyle = WHITE;
+  g.lineWidth = 1.6 * pxPerMm;
+  g.strokeText('С', x, letterY);
+  g.fillStyle = BLACK;
+  g.fillText('С', x, letterY);
+
   g.restore();
 }
 
 // ── Сборка листа ─────────────────────────────────────────────────────────────
 
 /**
- * Отрисовка листа А4: рамка, план, легенда, строка «Выполнил».
- * signatureCanvas — необязательный canvas подписи (для пакетного PDF в итерации 3).
+ * Отрисовка листа А4: рамка по ГОСТ, план, нижний блок (легенда + штамп).
+ * bounds      — необязательный габарит участка (для разбивки плана на листы);
+ * scaleDenom  — знаменатель точного масштаба 1:M (null — вписать габарит);
+ * sheetIndex  — номер листа (1-based), sheetTotal — всего листов плана;
+ * signatureCanvas — необязательный canvas подписи (для пакетного PDF).
  */
-function renderSheet({ orientation, areaMode, author, signatureCanvas = null }) {
+function renderSheet({
+  orientation, areaMode, author, signatureCanvas = null, bounds = null,
+  scaleDenom = null, sheetIndex = 1, sheetTotal = 1,
+}) {
   // Промер БВР перечитываем на каждый экспорт — данные могли измениться.
   surveyCache = new Map();
 
@@ -702,40 +1165,46 @@ function renderSheet({ orientation, areaMode, author, signatureCanvas = null }) 
   g.fillStyle = WHITE;
   g.fillRect(0, 0, sheet.w, sheet.h);
 
-  const frameLeft = MARGIN.left;
-  const frameTop = MARGIN.top;
-  const frameRight = sheet.w - MARGIN.right;
-  const frameBottom = sheet.h - MARGIN.bottom;
-  const frameW = frameRight - frameLeft;
-  const frameH = frameBottom - frameTop;
+  const L = gostSheetLayout(sheet);
 
-  // Чертёжная рамка.
-  g.strokeStyle = BLACK;
-  g.lineWidth = 2;
-  g.strokeRect(frameLeft, frameTop, frameW, frameH);
+  // Чертёжная рамка по ГОСТ: 20 мм слева, по 5 мм с остальных сторон.
+  drawGostFrame(g, L);
 
-  // Область плана: вся ширина внутри рамки до frameBottom − 95.
-  const planArea = {
-    x: frameLeft,
-    y: frameTop,
-    w: frameW,
-    h: (frameBottom - SIGN_BAND) - frameTop,
-  };
+  // Камера: точный масштаб 1:scaleDenom либо вписывание габарита в область.
+  let cam = null;
+  if (scaleDenom) {
+    const ppm = pxPerMeterFor(sheet, scaleDenom);
+    const b = bounds || collectWellBounds() || collectAllBounds();
+    if (b) cam = scaleCamera((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2, ppm);
+  } else {
+    cam = bounds
+      ? cameraForBounds(bounds, L.drawRect)
+      : (areaMode === 'view' ? viewCamera(L.drawRect) : blockCamera(L.drawRect));
+  }
+  if (cam) drawPlan(g, L.drawRect, cam);
 
-  const cam = areaMode === 'view' ? viewCamera(planArea) : blockCamera(planArea);
-  if (cam) drawPlan(g, planArea, cam);
+  // Знак направления на север — в правом верхнем углу поля чертежа.
+  drawNorthArrow(g, L);
 
-  // Заголовок блока — имя слоя со скважинами, в верхней левой части рамки.
-  drawBlockTitle(g, frameLeft + 24, frameTop + 36, findBlockName());
+  // Полоса «Условные обозначения» — верхняя часть нижнего блока.
+  drawGostLegend(g, L.frameLeft, L.legendTop, L.frameRight - L.frameLeft, L.legendH, L.pxPerMm, [
+    { kind: 'text', color: RED, sample: '9.3', text: 'Проектная глубина' },
+    { kind: 'text', color: BLUE, sample: '8.0', text: 'Фактическая глубина' },
+    { kind: 'text', color: BLACK, sample: '74°', text: 'Фактический угол' },
+  ]);
 
-  // Легенда в левом нижнем углу, нижний край — frameBottom − 110.
-  // Всегда ровно три строки (проект / факт глубина / факт угол).
-  const legendW = Math.min(780, frameW - 40);
-  const legendBottom = frameBottom - LEGEND_GAP;
-  drawLegend(g, frameLeft, legendBottom - LEGEND_H, legendW, LEGEND_H);
-
-  // Строка «Выполнил» + рукописная подпись.
-  drawSignature(g, frameLeft, frameRight, frameBottom, author, signatureCanvas);
+  // Основная надпись (штамп) — нижняя часть нижнего блока.
+  const blockName = findBlockName();
+  const denom = scaleDenom || (cam ? Math.round(1000 * L.pxPerMm / (cam.s * K)) : null);
+  drawGostStamp(g, L, {
+    author,
+    signatureCanvas,
+    title: 'Промер контурного ряда',
+    subtitle: blockName ? `Блок: ${blockName}` : '',
+    scaleText: denom ? `1:${denom}` : '—',
+    sheetText: sheetTotal > 1 ? `${sheetIndex}/${sheetTotal}` : String(sheetIndex),
+    dateText: formatDate(new Date()),
+  });
 
   return out;
 }
@@ -746,6 +1215,40 @@ function renderSheet({ orientation, areaMode, author, signatureCanvas = null }) 
  */
 export function renderPlanSheet({ orientation, areaMode, author, signatureCanvas = null }) {
   return renderSheet({ orientation, areaMode, author, signatureCanvas });
+}
+
+/**
+ * Публичный рендер плана с автоматической разбивкой на листы А4
+ * в точном масштабе 1:scaleDenom. Возвращает массив готовых canvas.
+ *
+ * Север всегда строго сверху, масштаб по X и Y единый — лист не поворачивается.
+ * Число листов определяется тем, помещается ли ряд скважин в кадр viewW × viewH.
+ * Название чертежа, блок, масштаб и номер листа выводятся только в штампе.
+ */
+export function renderPlanSheets({ orientation, scaleDenom = 500, author, signatureCanvas = null }) {
+  const sheet = SHEETS[orientation] || SHEETS.portrait;
+  const ppm = pxPerMeterFor(sheet, scaleDenom);
+  const L = gostSheetLayout(sheet);
+
+  // Видимая область чертежа в метрах при заданном масштабе.
+  const viewW = L.drawRect.w / ppm;
+  const viewH = L.drawRect.h / ppm;
+
+  const wells = collectWells();
+  const segs = planSheetsByScale(wells, viewW, viewH);
+  const total = segs.length;
+
+  const sheets = [];
+  for (let i = 0; i < total; i++) {
+    const seg = segs[i];
+    const bounds = segmentBounds(wells, seg);
+
+    sheets.push(renderSheet({
+      orientation, areaMode: 'all', author, signatureCanvas, bounds, scaleDenom,
+      sheetIndex: i + 1, sheetTotal: total,
+    }));
+  }
+  return sheets;
 }
 
 // ── Офлайн-генерация PDF (А4, многостраничный) ───────────────────────────────
@@ -973,7 +1476,7 @@ export function createSignaturePad(canvas, clearBtn) {
  * Росчерк обрезается по bounding box ненулевой альфы и вписывается
  * по центру линии с сохранением пропорций, слегка перекрывая её снизу.
  */
-export function drawSignatureImage(g, sigCanvas, xStart, xEnd, yLine) {
+export function drawSignatureImage(g, sigCanvas, xStart, xEnd, yLine, maxH = 92) {
   if (!sigCanvas) return;
   const sw = sigCanvas.width, sh = sigCanvas.height;
   if (!sw || !sh) return;
@@ -998,8 +1501,8 @@ export function drawSignatureImage(g, sigCanvas, xStart, xEnd, yLine) {
   const bh = maxY - minY + 1;
 
   // Целевая высота росчерка и доступная ширина между текстами строки.
-  // Высота увеличена в 2 раза (46 → 92 px) — подпись крупнее на печати.
-  const maxH = 92;
+  // По умолчанию 92 px — подпись крупная на печати; штамп листа передаёт
+  // свою высоту, чтобы росчерк не выходил за пределы основной надписи.
   const maxW = Math.max(20, (xEnd - xStart) - 16);
   const scale = Math.min(maxH / bh, maxW / bw);
   const dw = bw * scale;

@@ -403,7 +403,7 @@
 
         <div class="section-export-plan-row">
           <label class="section-export-check">
-            <input type="checkbox" id="sectionExportPlan">
+            <input type="checkbox" id="sectionExportPlan" checked>
             <span>План блока</span>
           </label>
           <label class="section-export-orient">Ориентация
@@ -412,10 +412,16 @@
               <option value="portrait">Книжная</option>
             </select>
           </label>
+          <label class="section-export-orient">Масштаб 1 :
+            <input id="sectionPlanScale" type="number" value="500" step="50" min="50">
+          </label>
         </div>
 
         <div class="section-export-wells-head">
           <span>Разрезы скважин</span>
+          <label class="section-export-orient">Масштаб 1 :
+            <input id="sectionSectionScale" type="number" value="100" step="50" min="50">
+          </label>
           <div class="section-export-quick">
             <button id="sectionWellsAll" type="button">Все</button>
             <button id="sectionWellsNone" type="button">Снять все</button>
