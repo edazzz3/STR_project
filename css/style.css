@@ -1022,6 +1022,120 @@ label.switch input:checked + .track::after {
 }
 #sectionCanvas:active { cursor: grabbing; }
 
+/* Спойлер дополнительных настроек разреза.
+   На ПК контейнер «растворяется» (display: contents): его элементы остаются
+   в общем ряду шапки, как было до появления спойлера. */
+.section-extra-controls { display: contents; }
+.section-extra-controls > button { align-self: flex-end; }
+
+/* Элементы мобильной шапки по умолчанию скрыты — включаются в медиазапросе. */
+.section-export-top,
+.section-toggle-extra,
+.section-close-x { display: none; }
+
+/* ── Мобильная шапка разреза: компактный верх + спойлер настроек ── */
+@media (max-width: 768px) {
+  /* Окно разреза — почти на всю высоту экрана: чертёж получает максимум места. */
+  .modal-body-section {
+    width: 100vw;
+    min-width: 0;
+    max-width: 100vw;
+    height: 96vh;
+    max-height: 96vh;
+    border-radius: 0;
+  }
+
+  /* Шапка: одна компактная строка без лишних отступов. */
+  .section-title {
+    padding: 6px 8px;
+    gap: 6px;
+    font-size: 13px;
+  }
+  .section-title-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Кнопки шапки: компактные габариты, но удобная зона тапа. */
+  .section-title .section-export-top,
+  .section-title .section-toggle-extra,
+  .section-title .section-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elev);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .section-title .section-export-top:hover,
+  .section-title .section-toggle-extra:hover,
+  .section-title .section-close:hover {
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+  }
+  /* Активное состояние спойлера — видно, что настройки раскрыты. */
+  .section-title .section-toggle-extra.active {
+    background: var(--accent-1);
+    border-color: var(--accent-1);
+    color: #fff;
+  }
+  .section-title .section-toggle-extra.active:hover {
+    background: var(--accent-1);
+    filter: brightness(1.08);
+  }
+  /* Закрытие — компактный крестик вместо широкой кнопки «Закрыть». */
+  .section-title .section-close {
+    margin-left: 0;
+    min-width: 34px;
+    padding: 0 8px;
+    font-size: 15px;
+    line-height: 1;
+  }
+  .section-close-text { display: none; }
+  .section-close-x { display: inline; }
+
+  /* Панель управления: постоянно видна только строка переключения скважин. */
+  .section-controls {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+  .section-well-row {
+    flex: 1 1 100%;
+    align-items: stretch;
+  }
+  .section-well-row label { flex: 1 1 auto; min-width: 0; }
+  .section-well-row select { width: 100%; min-width: 0; }
+  .section-well-label { display: none; }
+  .section-controls .section-nav { min-width: 38px; }
+  /* Дублирующая кнопка «Экспорт» в панели на мобильных не нужна — она в шапке. */
+  .section-controls > #sectionExport { display: none; }
+
+  /* Спойлер: свёрнут по умолчанию, раскрывается классом .open. */
+  .section-extra-controls { display: none; }
+  .section-extra-controls.open {
+    display: flex;
+    flex: 1 1 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .section-extra-controls label { width: 100%; }
+  .section-extra-controls select,
+  .section-extra-controls input[type=number] { width: 100%; }
+  .section-extra-controls > button { align-self: stretch; }
+  .section-extra-controls .section-dim-group { align-self: stretch; }
+  .section-extra-controls .section-dim-group .section-dim-btn { flex: 1 1 auto; }
+}
+
 /* ── Модал экспорта плана БВР ────────────────────── */
 .modal-body-plan {
   width: 360px;

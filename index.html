@@ -333,32 +333,43 @@
   <div class="modal-backdrop"></div>
   <div class="modal-body modal-body-section">
     <div class="modal-title section-title">
-      <span>Разрез по скважине</span>
-      <button id="sectionClose" class="section-close">Закрыть</button>
+      <span class="section-title-text">Разрез по скважине</span>
+      <!-- Мобильная шапка: экспорт, переключатель спойлера и компактное закрытие -->
+      <button id="sectionExportTop" type="button" class="section-export-top" title="Экспорт листов А4: план блока и разрезы скважин">Экспорт</button>
+      <button id="sectionToggleExtra" type="button" class="section-toggle-extra" aria-expanded="false" aria-controls="sectionExtraControls" title="Показать/скрыть настройки разреза">⚙ Настройки</button>
+      <button id="sectionClose" class="section-close" title="Закрыть">
+        <span class="section-close-text">Закрыть</span>
+        <span class="section-close-x" aria-hidden="true">✕</span>
+      </button>
     </div>
     <div class="section-controls">
       <div class="section-well-row">
         <button id="sectionPrev" class="section-nav" title="Предыдущая скважина">←</button>
-        <label>Скважина:
+        <label>
+          <span class="section-well-label">Скважина:</span>
           <select id="sectionWell"></select>
         </label>
         <button id="sectionNext" class="section-nav" title="Следующая скважина">→</button>
       </div>
-      <label>Факт. поверхность:
-        <select id="sectionFactDtm"></select>
-      </label>
-      <label>Проект. поверхность:
-        <select id="sectionProjDtm"></select>
-      </label>
-      <label>Ширина, ±м:
-        <input id="sectionHalfWidth" type="number" value="20" min="1" step="1" inputmode="decimal">
-      </label>
-      <button id="sectionFit">По размеру</button>
-      <div class="section-dim-group" role="group" aria-label="Инструменты размеров">
-        <button id="sectionDimLinear" class="section-dim-btn" title="Линейный размер (горизонтальный/вертикальный)">Линейный</button>
-        <button id="sectionDimParallel" class="section-dim-btn" title="Параллельный размер">Параллельный</button>
-        <button id="sectionDimAngle" class="section-dim-btn" title="Угловой размер">Угловой</button>
-        <button id="sectionDimDelete" class="section-dim-btn section-dim-delete" title="Удалить выделенный размер" disabled>Удалить</button>
+      <!-- Спойлер дополнительных настроек: на ПК всегда раскрыт (display: contents),
+           на мобильных свёрнут по умолчанию и раскрывается кнопкой «Настройки». -->
+      <div class="section-extra-controls" id="sectionExtraControls">
+        <label>Факт. поверхность:
+          <select id="sectionFactDtm"></select>
+        </label>
+        <label>Проект. поверхность:
+          <select id="sectionProjDtm"></select>
+        </label>
+        <label>Ширина, ±м:
+          <input id="sectionHalfWidth" type="number" value="20" min="1" step="1" inputmode="decimal">
+        </label>
+        <button id="sectionFit">По размеру</button>
+        <div class="section-dim-group" role="group" aria-label="Инструменты размеров">
+          <button id="sectionDimLinear" class="section-dim-btn" title="Линейный размер (горизонтальный/вертикальный)">Линейный</button>
+          <button id="sectionDimParallel" class="section-dim-btn" title="Параллельный размер">Параллельный</button>
+          <button id="sectionDimAngle" class="section-dim-btn" title="Угловой размер">Угловой</button>
+          <button id="sectionDimDelete" class="section-dim-btn section-dim-delete" title="Удалить выделенный размер" disabled>Удалить</button>
+        </div>
       </div>
       <button id="sectionExport" type="button" title="Экспорт листов А4: план блока и разрезы скважин">Экспорт</button>
     </div>

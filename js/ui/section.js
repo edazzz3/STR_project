@@ -353,6 +353,11 @@ export function createSectionModal({ state, renderPlanSheet }) {
   const btnClose = document.getElementById('sectionClose');
   const backdrop = modal.querySelector('.modal-backdrop');
 
+  // ── Мобильная шапка: спойлер дополнительных настроек ──
+  const btnExportTop = document.getElementById('sectionExportTop');
+  const btnToggleExtra = document.getElementById('sectionToggleExtra');
+  const extraControls = document.getElementById('sectionExtraControls');
+
   // ── Окно пакетного экспорта (план блока + разрезы скважин) ──
   const exportModal = document.getElementById('sectionExportModal');
   const exportBackdrop = exportModal ? exportModal.querySelector('.modal-backdrop') : null;
@@ -1730,6 +1735,31 @@ export function createSectionModal({ state, renderPlanSheet }) {
     draw();
   }
 
+  // ── Спойлер дополнительных настроек (мобильные экраны) ──
+  /** Раскрыт ли спойлер настроек. */
+  function isExtraOpen() {
+    return !!(extraControls && extraControls.classList.contains('open'));
+  }
+
+  /**
+   * Раскрыть/свернуть спойлер настроек.
+   * На ПК контейнер всегда видим (display: contents), поэтому класс .open
+   * влияет на раскладку только на мобильных экранах.
+   */
+  function setExtraOpen(open) {
+    if (!extraControls) return;
+    const next = !!open;
+    const changed = isExtraOpen() !== next;
+    extraControls.classList.toggle('open', next);
+    if (btnToggleExtra) {
+      btnToggleExtra.classList.toggle('active', next);
+      btnToggleExtra.setAttribute('aria-expanded', next ? 'true' : 'false');
+    }
+    if (!changed) return;
+    // Канвас занимает освободившееся место: пересчёт размера и перерисовка.
+    requestAnimationFrame(() => { resize(); fitView(); draw(); });
+  }
+
   // ── Заполнение селектов ──
   function populateWells() {
     selWell.innerHTML = '';
@@ -2471,6 +2501,12 @@ export function createSectionModal({ state, renderPlanSheet }) {
   }
 
   if (btnExport) btnExport.addEventListener('click', openExportModal);
+  // Дублирующая кнопка «Экспорт» в мобильной шапке.
+  if (btnExportTop) btnExportTop.addEventListener('click', openExportModal);
+  // Переключатель спойлера дополнительных настроек.
+  if (btnToggleExtra) {
+    btnToggleExtra.addEventListener('click', () => setExtraOpen(!isExtraOpen()));
+  }
   if (btnExportCancel) btnExportCancel.addEventListener('click', closeExportModal);
   if (exportBackdrop) exportBackdrop.addEventListener('click', closeExportModal);
   if (btnExportDownload) btnExportDownload.addEventListener('click', doExport);
@@ -2523,6 +2559,9 @@ export function createSectionModal({ state, renderPlanSheet }) {
     updateToolButtons();
     updateDeleteBtn();
     canvas.style.cursor = '';
+    // На мобильных каждый раз стартуем со свёрнутым спойлером —
+    // сразу открывается крупный чертёж на всю высоту.
+    setExtraOpen(false);
     populateSurfaces();
     populateWells();
     modal.hidden = false;
