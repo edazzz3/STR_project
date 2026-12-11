@@ -1,6 +1,7 @@
 // Обработка жестов и ввода: pan (1 палец), pinch (2 пальца), зум колесом, тап.
 // Модуль не знает про view/render — только дёргает колбэки.
-export function createInput({ canvas, getScale, onPan, onPinch, onWheelZoom, onTap }) {
+// onGestureEnd — все пальцы отпущены: рендер делает одну чёткую перерисовку.
+export function createInput({ canvas, getScale, onPan, onPinch, onWheelZoom, onTap, onGestureEnd }) {
   const ps = new Map();
   let pinch0 = null, moved = 0, downAt = 0;
 
@@ -36,6 +37,8 @@ export function createInput({ canvas, getScale, onPan, onPinch, onWheelZoom, onT
     if (wasTap) onTap(e.clientX, e.clientY);
     ps.delete(e.pointerId);
     if (ps.size < 2) pinch0 = null;
+    // Все пальцы отпущены — жест завершён, можно перерисовать векторы чётко.
+    if (ps.size === 0 && onGestureEnd) onGestureEnd();
   }
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);

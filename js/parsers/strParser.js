@@ -129,11 +129,13 @@ function isAxisLine(line) {
 /**
  * @param {string} text  содержимое файла
  * @param {boolean} swap поменять X/Y
- * @returns {{pts: Array, groups: Array, header: string, records: Array<number|null>, recordCount: number}}
+ * @returns {{pts: Array, groups: Array, header: string, records: Array<number|null>, recordCount: number, bbox: Object|null}}
  *   pts:    {id, x, y, z, d:[D1,...], drill?: {az, dip, depth, actual, end}}
- *   groups: подряд идущие записи с одним номером стринга {id, idx[], text?, center?}
+ *   groups: подряд идущие записи с одним номером стринга {id, idx[], text?, center?, bbox?}
  *   records: 1-based таблица записей .str; records[k-1] = индекс в pts | null (разделитель).
  *            Нужна для материализации вершин .dtm. Пустые строки слот не занимают.
+ *   bbox:   {minX, maxX, minY, maxY} всего слоя (null — нет точек). Считается один раз
+ *           при парсинге и используется 2D-рендером для отсечения по экрану.
  */
 export function parseStr(text, swap = false) {
   const pts = [], groups = [], records = [];
@@ -177,5 +179,33 @@ export function parseStr(text, swap = false) {
     }
   }
 
-  return { pts, groups, header, records, recordCount: records.length };
+  // ── Bounding box: считается один раз при парсинге (для отсечения по экрану) ──
+  // В bbox стринга включаем и концы стволов скважин, чтобы не отсечь их при culling.
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const g of groups) {
+    let gminX = Infinity, gmaxX = -Infinity, gminY = -Infinity, gmaxY = -Infinity;
+    for (const i of g.idx) {
+      const p = pts[i];
+      if (p.x < gminX) gminX = p.x;
+      if (p.x > gmaxX) gmaxX = p.x;
+      if (p.y < gminY) gminY = p.y;
+      if (p.y > gmaxY) gmaxY = p.y;
+      if (p.drill) {
+        const e = p.drill.end;
+        if (e.x < gminX) gminX = e.x;
+        if (e.x > gmaxX) gmaxX = e.x;
+        if (e.y < gminY) gminY = e.y;
+        if (e.y > gmaxY) gmaxY = e.y;
+      }
+    }
+    if (gminX === Infinity) continue;
+    g.bbox = { minX: gminX, maxX: gmaxX, minY: gminY, maxY: gmaxY };
+    if (gminX < minX) minX = gminX;
+    if (gmaxX > maxX) maxX = gmaxX;
+    if (gminY < minY) minY = gminY;
+    if (gmaxY > maxY) maxY = gmaxY;
+  }
+  const bbox = minX === Infinity ? null : { minX, maxX, minY, maxY };
+
+  return { pts, groups, header, records, recordCount: records.length, bbox };
 }

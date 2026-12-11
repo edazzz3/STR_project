@@ -290,9 +290,16 @@ label.switch input:checked + .track::after {
 .theme-btn { margin-left: auto; }
 
 /* ── Canvas ──────────────────────────────────────── */
+/* Контейнер карты: во время жеста канвас сдвигается CSS-transform и не должен
+   вылезать за пределы экрана. */
+#mapWrap {
+  position: fixed; inset: 0; overflow: hidden;
+}
 #c, #c3 {
   display: block; width: 100vw; height: 100vh;
   touch-action: none; position: absolute; top: 0; left: 0;
+  /* Аппаратный transform во время панорамирования/зума: точка отсчёта — левый верх. */
+  transform-origin: 0 0; will-change: transform;
 }
 #c3 { display: none; }
 

@@ -165,8 +165,11 @@
   </button>
 </div>
 
-<canvas id="c"></canvas>
-<canvas id="c3"></canvas>
+<!-- Контейнер карты: обрезает канвас, выходящий за экран при CSS-transform во время жеста -->
+<div id="mapWrap">
+  <canvas id="c"></canvas>
+  <canvas id="c3"></canvas>
+</div>
 <div id="info">Откройте файл .str (кнопка импорта)</div>
 <div id="loader" hidden><div class="spinner"></div><span>Загрузка 3D…</span></div>
 

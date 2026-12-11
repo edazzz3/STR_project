@@ -153,6 +153,8 @@ export function createImportHandler({
             pts: parsed.pts, groups: parsed.groups,
             header: parsed.header,
             records: parsed.records,
+            // bbox слоя и стрингов посчитан парсером — нужен 2D-рендеру для отсечения.
+            bbox: parsed.bbox,
           };
           state.layers.push(layer);
           // Резолвим ожидающие .dtm, которые ждали именно этот .str.

@@ -16,6 +16,12 @@ const HL_EXTRA = 4;
 const MS_COLOR = '#ff8800';
 const MS_ARROW_LEN = 10;
 const MS_ARROW_HALF = 4;
+// Отсечение по экрану: запас в пикселях вокруг видимой области (чтобы не «мигали» края).
+const VIEW_PAD = 48;
+// Минимальный средний экранный шаг между точками, при котором ещё рисуем подписи.
+const LABEL_MIN_SPACING = 14;
+// Ограничение DPR: на мобильных (DPR 3–4) это в разы снижает число пикселей без потери чёткости.
+const MAX_DPR = 1.5;
 
 const fmtZ = z => String(Number((+z).toFixed(3)));
 const fmtShort = v => {
@@ -70,10 +76,16 @@ export function createRender2d({
   onTap,
 }) {
   const ctx = cv.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
+  let dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
   const view = { s: 1, cx: 0, cy: 0, ox: 0, oy: 0 };
   let enabled = true;
   let highlighted = null;
+
+  // Быстрый путь жеста: во время движения двигаем канвас аппаратным CSS-transform,
+  // а векторы перерисовываем один раз после остановки.
+  let baseCam = null;       // состояние камеры, фактически нарисованное на канвасе
+  let transformed = false;  // был ли применён CSS-transform
+  let wheelTimer = 0;       // debounce для зума колесом
 
   let measureActive = false;
   let measureP1 = null;
@@ -142,9 +154,77 @@ export function createRender2d({
     return { fields: [], round: false };
   };
 
+  /** Видимая область экрана в мировых координатах (с запасом VIEW_PAD px). */
+  function viewBounds() {
+    const a = toWorld(-VIEW_PAD, -VIEW_PAD);
+    const b = toWorld(innerWidth + VIEW_PAD, innerHeight + VIEW_PAD);
+    return {
+      minX: Math.min(a.x, b.x), maxX: Math.max(a.x, b.x),
+      minY: Math.min(a.y, b.y), maxY: Math.max(a.y, b.y),
+    };
+  }
+
+  /** Пересекается ли bbox с видимой областью vb? */
+  function bboxIntersects(b, vb) {
+    if (!b) return false;
+    return !(b.maxX < vb.minX || b.minX > vb.maxX || b.maxY < vb.minY || b.minY > vb.maxY);
+  }
+
+  /**
+   * Ленивый расчёт bbox слоя и его стрингов, если парсер его не сохранил
+   * (например, .txt). Результат кэшируется на объектах слоя/группы.
+   */
+  function ensureLayerBbox(L) {
+    if (L.bbox !== undefined) return L.bbox;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const g of L.groups) {
+      if (!g.bbox) {
+        let gminX = Infinity, gmaxX = -Infinity, gminY = -Infinity, gmaxY = -Infinity;
+        for (const i of g.idx) {
+          const p = L.pts[i];
+          if (!p) continue;
+          if (p.x < gminX) gminX = p.x;
+          if (p.x > gmaxX) gmaxX = p.x;
+          if (p.y < gminY) gminY = p.y;
+          if (p.y > gmaxY) gmaxY = p.y;
+          if (p.drill) {
+            const e = p.drill.end;
+            if (e.x < gminX) gminX = e.x;
+            if (e.x > gmaxX) gmaxX = e.x;
+            if (e.y < gminY) gminY = e.y;
+            if (e.y > gmaxY) gmaxY = e.y;
+          }
+        }
+        if (gminX !== Infinity) g.bbox = { minX: gminX, maxX: gmaxX, minY: gminY, maxY: gmaxY };
+      }
+      const b = g.bbox;
+      if (!b) continue;
+      if (b.minX < minX) minX = b.minX;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    L.bbox = minX === Infinity ? null : { minX, maxX, minY, maxY };
+    return L.bbox;
+  }
+
+  /**
+   * Оценка плотности подписей: средний экранный шаг между точками слоя.
+   * Если он меньше LABEL_MIN_SPACING, подписи накладываются — текст не рисуем.
+   */
+  function labelsTooDense(L) {
+    const b = L.bbox;
+    if (!b || L.pts.length < 2) return false;
+    const span = Math.max((b.maxX - b.minX) * view.s, (b.maxY - b.minY) * view.s);
+    const spacing = span / Math.sqrt(L.pts.length);
+    return spacing < LABEL_MIN_SPACING;
+  }
+
   function resize() {
-    cv.width = innerWidth * dpr;
-    cv.height = innerHeight * dpr;
+    // DPR пересчитываем при каждом изменении размера и ограничиваем сверху.
+    dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    cv.width = Math.round(innerWidth * dpr);
+    cv.height = Math.round(innerHeight * dpr);
     cv.style.width = innerWidth + 'px';
     cv.style.height = innerHeight + 'px';
     draw();
@@ -209,6 +289,38 @@ export function createRender2d({
     return worldToPdf(pdfLayer.affine, w.x, w.y);
   }
 
+  /** Запоминает состояние камеры, которое сейчас нарисовано на канвасе. */
+  function captureBase() {
+    if (baseCam) return;
+    baseCam = { s: view.s, cx: view.cx, cy: view.cy, ox: view.ox, oy: view.oy };
+    transformed = false;
+  }
+
+  /**
+   * Применяет к канвасу аппаратный CSS-transform, соответствующий текущей камере.
+   * Формулы выведены из toScreen(): S1(p) = k * S0(p) + t, где k = s1 / s0.
+   * Это гарантирует, что карта движется точно за пальцем, а зум идёт к точке под курсором.
+   */
+  function applyTransform() {
+    if (!baseCam) return;
+    const k = view.s / baseCam.s;
+    const W = innerWidth, H = innerHeight;
+    const tx = (baseCam.cx - view.cx) * view.s + W / 2 + view.ox - k * (W / 2 + baseCam.ox);
+    const ty = (view.cy - baseCam.cy) * view.s + H / 2 + view.oy - k * (H / 2 + baseCam.oy);
+    cv.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    transformed = true;
+  }
+
+  /** Сбрасывает CSS-transform и делает одну чёткую перерисовку (если она нужна). */
+  function commitTransform() {
+    if (!baseCam) return;
+    const needDraw = transformed;
+    baseCam = null;
+    transformed = false;
+    cv.style.transform = '';
+    if (needDraw) draw();
+  }
+
   function drawPdfLayer(L) {
     if (!L.affine) return;
     const T = L.affine, s = view.s;
@@ -221,34 +333,74 @@ export function createRender2d({
     ctx.restore();
   }
 
-  function drawLayer(L) {
+  function drawLayer(L, vb) {
     const { pts, groups } = L;
     const visibleGroups = groups.filter(g => !isStreamHidden(g, L));
-    const hasLine = visibleGroups.some(g => styleFor(g).kind === 'line');
+    // Стиль группы считается один раз за кадр (включая адаптацию под тему).
+    const styleCache = new Map();
+    const stOf = g => {
+      let st = styleCache.get(g);
+      if (!st) { st = styleFor(g); styleCache.set(g, st); }
+      return st;
+    };
+    const hasLine = visibleGroups.some(g => stOf(g).kind === 'line');
+    // При мелком масштабе подписи накладываются — не тратим время на текст.
+    const showLabels = !labelsTooDense(L);
 
-    // Pass 0: линии, стволы скважин
+    // Pass 0: линии — батчинг по (цвет, толщина): один путь и один stroke на группу стилей.
+    const buckets = new Map();
     for (const g of visibleGroups) {
-      const st = styleFor(g);
-
-      if (st.kind === 'line') {
-        ctx.strokeStyle = st.color;
-        ctx.lineWidth = st.width || 2;
-        ctx.beginPath();
-        g.idx.forEach((i, k) => {
-          const [sx, sy] = toScreen(pts[i]);
-          if (k === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
-        });
-        ctx.stroke();
-        if (g.text) {
-          const [sx, sy] = toScreen(g.center);
-          ctx.fillStyle = st.color;
-          ctx.font = `15px ${FONT}`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(g.text, sx, sy);
+      const st = stOf(g);
+      if (st.kind !== 'line') continue;
+      if (!bboxIntersects(g.bbox, vb)) continue;      // стринг целиком вне экрана
+      const width = st.width || 2;
+      const key = st.color + '|' + width;
+      let b = buckets.get(key);
+      if (!b) { b = { color: st.color, width, groups: [] }; buckets.set(key, b); }
+      b.groups.push(g);
+    }
+    for (const b of buckets.values()) {
+      ctx.strokeStyle = b.color;
+      ctx.lineWidth = b.width;
+      ctx.beginPath();
+      for (const g of b.groups) {
+        const n = g.idx.length;
+        let lastSx = 0, lastSy = 0;
+        for (let k = 0; k < n; k++) {
+          const [sx, sy] = toScreen(pts[g.idx[k]]);
+          if (k === 0) {
+            ctx.moveTo(sx, sy);
+            lastSx = sx; lastSy = sy;
+            continue;
+          }
+          // Пропуск микро-отрезков: точка ближе 1.5 px по обеим осям (кроме последней).
+          if (k < n - 1 && Math.abs(sx - lastSx) < 1.5 && Math.abs(sy - lastSy) < 1.5) continue;
+          ctx.lineTo(sx, sy);
+          lastSx = sx; lastSy = sy;
         }
       }
+      ctx.stroke();
+    }
 
+    // Подписи в центре контуров (номера стрингов) — только при достаточном масштабе.
+    if (showLabels) {
+      for (const g of visibleGroups) {
+        const st = stOf(g);
+        if (st.kind !== 'line' || !g.text) continue;
+        if (!bboxIntersects(g.bbox, vb)) continue;
+        const [sx, sy] = toScreen(g.center);
+        ctx.fillStyle = st.color;
+        ctx.font = `15px ${FONT}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(g.text, sx, sy);
+      }
+    }
+
+    // Стволы скважин — как раньше, отдельными линиями.
+    for (const g of visibleGroups) {
+      if (!bboxIntersects(g.bbox, vb)) continue;
+      const st = stOf(g);
       for (const i of g.idx) {
         const p = pts[i];
         if (!p.drill) continue;
@@ -265,8 +417,9 @@ export function createRender2d({
 
     // Pass 1: точки + подписи полей
     for (const g of visibleGroups) {
-      const st = styleFor(g);
+      const st = stOf(g);
       if (st.kind !== 'points') continue;
+      if (!bboxIntersects(g.bbox, vb)) continue;
 
       const isDrillGroup = g.idx.some(i => pts[i].drill);
 
@@ -280,6 +433,7 @@ export function createRender2d({
         ctx.arc(sx, sy, st.size, 0, Math.PI * 2);
         ctx.fill();
 
+        if (!showLabels) continue;
         const { fields, round } = labelsFor(p, g, hasLine);
         if (fields.length) {
           ctx.font = `12px ${FONT}`;
@@ -391,6 +545,9 @@ export function createRender2d({
 
   function draw() {
     if (!enabled) return;
+    // Любая полная перерисовка (программное изменение вида, слоёв, темы) отменяет
+    // быстрый CSS-transform — иначе картинка окажется сдвинутой дважды.
+    if (baseCam) { baseCam = null; transformed = false; cv.style.transform = ''; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
     ctx.fillRect(0, 0, innerWidth, innerHeight);
@@ -401,7 +558,13 @@ export function createRender2d({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     // .dtm отображается только в 3D — в 2D не рисуем.
-    for (const L of dataLayers()) drawLayer(L);
+    // Видимая область считается один раз на кадр; слои вне экрана пропускаются.
+    const vb = viewBounds();
+    for (const L of dataLayers()) {
+      const b = ensureLayerBbox(L);
+      if (!bboxIntersects(b, vb)) continue;
+      drawLayer(L, vb);
+    }
 
     drawMeasure();
   }
@@ -489,27 +652,42 @@ export function createRender2d({
   createInput({
     canvas: cv,
     getScale: () => view.s,
-    onPan: (dx, dy) => { view.ox += dx; view.oy += dy; draw(); },
+    // Во время движения — только CSS-transform, без тяжёлой перерисовки векторов.
+    onPan: (dx, dy) => {
+      captureBase();
+      view.ox += dx; view.oy += dy;
+      applyTransform();
+    },
     onPinch: (s, cx, cy) => {
+      captureBase();
       const before = toWorld(cx, cy);
       view.s = s;
       const after = toWorld(cx, cy);
       view.cx += before.x - after.x;
       view.cy += before.y - after.y;
-      draw();
+      applyTransform();
     },
     onWheelZoom: (cx, cy, factor) => {
+      captureBase();
       const before = toWorld(cx, cy);
       view.s *= factor;
       const after = toWorld(cx, cy);
       view.cx += before.x - after.x;
       view.cy += before.y - after.y;
-      draw();
+      applyTransform();
+      // Пока крутим колесо — мгновенный CSS-transform; после остановки — одна чёткая перерисовка.
+      clearTimeout(wheelTimer);
+      wheelTimer = setTimeout(commitTransform, 140);
     },
     onTap: (cx, cy) => {
       if (measureActive) return handleMeasureTap(cx, cy);
       if (onTap && onTap(cx, cy)) return;
       pick(cx, cy);
+    },
+    // Все пальцы отпущены — сбрасываем transform и перерисовываем чётко.
+    onGestureEnd: () => {
+      clearTimeout(wheelTimer);
+      commitTransform();
     },
   });
 
