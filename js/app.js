@@ -9,6 +9,7 @@ import { createPdfPagesModal } from './ui/pdfPages.js';
 import { createImportHandler } from './ui/importFiles.js';
 import { createSurveyModal } from './ui/survey.js';
 import { createPlanExport } from './ui/planExport.js';
+import { ensureLiteGeometry } from './parsers/strParser.js';
 import { state } from './state.js';
 
 const $ = id => document.getElementById(id);
@@ -20,6 +21,36 @@ const setInfo = t => { infoEl.textContent = t; };
 
 let r3 = null;
 let measureMode = false;
+
+// ── Режим контроллера (Lite Mode) ──
+// Состояние хранится в localStorage, по умолчанию выключено.
+const LITE_KEY = 'str::liteMode';
+const liteEl = $('liteMode');
+const isLiteMode = () => document.body.classList.contains('lite-mode');
+
+// Восстанавливаем сохранённое состояние при старте — ДО создания рендеров,
+// чтобы WebGLRenderer сразу создался с antialias:false в lite-режиме.
+const liteInitial = localStorage.getItem(LITE_KEY) === '1';
+document.body.classList.toggle('lite-mode', liteInitial);
+if (liteEl) liteEl.checked = liteInitial;
+
+// Применяет режим на лету: пересобирает 3D-линии .str и перерисовывает 2D/3D.
+function applyLiteMode(on) {
+  document.body.classList.toggle('lite-mode', !!on);
+  if (liteEl) liteEl.checked = !!on;
+  // Предрасчёт упрощённой геометрии для всех .str-слоёв.
+  if (on) {
+    for (const L of state.layers) {
+      if (L.kind === 'str') ensureLiteGeometry(L);
+    }
+  }
+  if (r2 && r2.draw) r2.draw();
+  if (r3) {
+    if (r3.setLiteMode) r3.setLiteMode();
+    // Пересборка 3D-линий .str под новый режим (с сохранением камеры).
+    if (state.mode3d && r3.build) r3.build(state.layers, { preserveCamera: true });
+  }
+}
 
 // ── Тема ──
 function applyTheme(theme) {
@@ -55,6 +86,7 @@ const r2 = createRender2d({
   getLabelConfig: () => state.labelConfig,
   getHiddenStreams: () => state.hiddenStreams,
   getTheme: () => state.theme,
+  getLiteMode: isLiteMode,
   onInfo: setInfo,
   onTap: (x, y) => georef.active && georef.tap(x, y),
 });
@@ -190,6 +222,7 @@ async function get3d() {
       onInfo: setInfo,
       getTheme: () => state.theme,
       getHiddenStreams: () => state.hiddenStreams,
+      getLiteMode: isLiteMode,
     });
   }
   return r3;
@@ -280,6 +313,15 @@ $('viewEast').addEventListener('click', () => applyView('east'));
 $('themeBtn').addEventListener('click', () => {
   applyTheme(state.theme === 'dark' ? 'light' : 'dark');
 });
+
+// ---------- РЕЖИМ КОНТРОЛЛЕРА (LITE) ----------
+if (liteEl) {
+  liteEl.addEventListener('change', () => {
+    const on = liteEl.checked;
+    localStorage.setItem(LITE_KEY, on ? '1' : '0');
+    applyLiteMode(on);
+  });
+}
 
 // ---------- 2D / 3D ----------
 $('mode3d').addEventListener('change', async e => {

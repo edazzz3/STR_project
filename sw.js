@@ -1,6 +1,6 @@
 // Оффлайн-кеширование: app shell — поштучно (один 404 не ломает весь install),
 // CDN-библиотеки — при первом использовании.
-const CACHE = 'str-viewer-v24';
+const CACHE = 'str-viewer-v25';
 const SHELL = [
   './', './index.html', './manifest.json', './css/style.css',
   './js/app.js', './js/state.js',

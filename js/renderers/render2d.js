@@ -1,6 +1,6 @@
 // 2D-рендер на canvas: слои PDF (снизу), затем STR и TXT (сверху). Камера, pick, измерения.
 // Жесты и зум — в ./input.js
-import { STYLES, DEFAULT_STYLE } from '../parsers/strParser.js';
+import { STYLES, DEFAULT_STYLE, ensureLiteGeometry } from '../parsers/strParser.js';
 import { worldToPdf } from '../parsers/pdfOverlay.js';
 import { createInput } from './input.js';
 
@@ -72,6 +72,7 @@ export function createRender2d({
   getLabelConfig,
   getHiddenStreams,
   getTheme,
+  getLiteMode,
   onInfo,
   onTap,
 }) {
@@ -93,6 +94,22 @@ export function createRender2d({
 
   const themeNow = () => (getTheme ? getTheme() : 'light');
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
+  const liteNow = () => (getLiteMode ? getLiteMode() : false);
+
+  // В lite-режиме не трогаем текстовые DOM-элементы (статус-строку) на каждом
+  // pointermove/touchmove — откладываем обновление до отпускания пальца.
+  let gestureActive = false;
+  let pendingInfo = null;
+  function info(msg) {
+    if (liteNow() && gestureActive) { pendingInfo = msg; return; }
+    onInfo(msg);
+  }
+  function flushInfo() {
+    if (pendingInfo == null) return;
+    const m = pendingInfo;
+    pendingInfo = null;
+    onInfo(m);
+  }
 
   const allLayers = () => getLayers() || [];
   const pdfLayers = () => allLayers().filter(L => L.kind === 'pdf' && L.visible && L.affine);
@@ -319,6 +336,9 @@ export function createRender2d({
     transformed = false;
     cv.style.transform = '';
     if (needDraw) draw();
+    // Жест завершён — можно обновить отложенные текстовые данные.
+    gestureActive = false;
+    flushInfo();
   }
 
   function drawPdfLayer(L) {
@@ -335,6 +355,8 @@ export function createRender2d({
 
   function drawLayer(L, vb) {
     const { pts, groups } = L;
+    // В lite-режиме лениво готовим упрощённую геометрию линий (только для экрана).
+    if (liteNow()) ensureLiteGeometry(L);
     const visibleGroups = groups.filter(g => !isStreamHidden(g, L));
     // Стиль группы считается один раз за кадр (включая адаптацию под тему).
     const styleCache = new Map();
@@ -364,10 +386,12 @@ export function createRender2d({
       ctx.lineWidth = b.width;
       ctx.beginPath();
       for (const g of b.groups) {
-        const n = g.idx.length;
+        // В lite-режиме рисуем упрощённую полилинию (исходные точки не трогаем).
+        const idx = (liteNow() && g.liteIdx) ? g.liteIdx : g.idx;
+        const n = idx.length;
         let lastSx = 0, lastSy = 0;
         for (let k = 0; k < n; k++) {
-          const [sx, sy] = toScreen(pts[g.idx[k]]);
+          const [sx, sy] = toScreen(pts[idx[k]]);
           if (k === 0) {
             ctx.moveTo(sx, sy);
             lastSx = sx; lastSy = sy;
@@ -596,7 +620,7 @@ export function createRender2d({
       const d = p.drill;
       const kind = d.actual ? 'факт' : 'проект';
       const num = p.d[2] || '—';
-      onInfo(`Стринг ${p.id} · № ${num} · Азм ${d.az}° · Накл ${d.dip}° · Глуб ${d.depth} м (${kind}) · ${base}`);
+      info(`Стринг ${p.id} · № ${num} · Азм ${d.az}° · Накл ${d.dip}° · Глуб ${d.depth} м (${kind}) · ${base}`);
       return;
     }
     if (p.id === 'txt') {
@@ -605,11 +629,11 @@ export function createRender2d({
       const parts = [`Точка ${name || '—'}`];
       if (desc) parts.push(desc);
       parts.push(base);
-      onInfo(parts.join(' · '));
+      info(parts.join(' · '));
       return;
     }
     const desc = p.d.map((v, i) => v ? `D${i + 1}=${v}` : '').filter(Boolean).join(' ');
-    onInfo(`Стринг ${p.id} · ${base}` + (desc ? ` · ${desc}` : ''));
+    info(`Стринг ${p.id} · ${base}` + (desc ? ` · ${desc}` : ''));
   }
 
   function resetHighlight() { highlighted = null; }
@@ -618,20 +642,20 @@ export function createRender2d({
     measureActive = !!v;
     measureP1 = null;
     measureP2 = null;
-    if (measureActive) onInfo('Режим измерения: тапните точку');
+    if (measureActive) info('Режим измерения: тапните точку');
     draw();
   }
 
   function handleMeasureTap(cx, cy) {
     const p = pickPoint(cx, cy);
     if (!p) {
-      onInfo('Рядом нет точки — тапните по точке данных');
+      info('Рядом нет точки — тапните по точке данных');
       return true;
     }
     if (!measureP1) {
       measureP1 = { x: p.x, y: p.y, z: p.z };
       measureP2 = null;
-      onInfo('Тапните вторую точку');
+      info('Тапните вторую точку');
       } else if (!measureP2) {
       measureP2 = { x: p.x, y: p.y, z: p.z };
       const dx = measureP2.x - measureP1.x;
@@ -639,11 +663,11 @@ export function createRender2d({
       const dz = measureP2.z - measureP1.z;
       const planar = Math.hypot(dx, dy);
       const spatial = Math.hypot(dx, dy, dz);
-      onInfo(`В плане: ${fmtDist(planar)} · Наклонное: ${fmtDist(spatial)}`);
+      info(`В плане: ${fmtDist(planar)} · Наклонное: ${fmtDist(spatial)}`);
     } else {
       measureP1 = { x: p.x, y: p.y, z: p.z };
       measureP2 = null;
-      onInfo('Тапните вторую точку');
+      info('Тапните вторую точку');
     }
     draw();
     return true;
@@ -654,11 +678,13 @@ export function createRender2d({
     getScale: () => view.s,
     // Во время движения — только CSS-transform, без тяжёлой перерисовки векторов.
     onPan: (dx, dy) => {
+      gestureActive = true;
       captureBase();
       view.ox += dx; view.oy += dy;
       applyTransform();
     },
     onPinch: (s, cx, cy) => {
+      gestureActive = true;
       captureBase();
       const before = toWorld(cx, cy);
       view.s = s;
@@ -668,6 +694,7 @@ export function createRender2d({
       applyTransform();
     },
     onWheelZoom: (cx, cy, factor) => {
+      gestureActive = true;
       captureBase();
       const before = toWorld(cx, cy);
       view.s *= factor;

@@ -4,7 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
-import { STYLES, DEFAULT_STYLE } from '../parsers/strParser.js';
+import { STYLES, DEFAULT_STYLE, ensureLiteGeometry } from '../parsers/strParser.js';
 import { createPivot } from './pivot.js';
 
 const MS_COLOR = 0xff8800;
@@ -65,12 +65,15 @@ function makeCircleTexture() {
   return tex;
 }
 
-export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, getLiteMode }) {
+  const liteNow = () => (getLiteMode ? getLiteMode() : false);
+  // В lite-режиме отключаем сглаживание (MSAA) — заметная экономия GPU на слабых устройствах.
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: !liteNow() });
   // Ограничиваем DPR: на retina-экранах полный DPR (2–3) даёт 4–9× пикселей
   // и роняет FPS. 1.5 — компромисс между качеством картинки и скоростью.
   const BASE_DPR = 1.5;
-  const basePixelRatio = () => Math.min(window.devicePixelRatio || 1, BASE_DPR);
+  // В lite-режиме базовый DPR = 1.0 — заметно меньше пикселей на слабых GPU.
+  const basePixelRatio = () => (liteNow() ? 1.0 : Math.min(window.devicePixelRatio || 1, BASE_DPR));
   renderer.setPixelRatio(basePixelRatio());
   // Тени в этом вьюере не используются — отключаем расчёт (экономия GPU).
   renderer.shadowMap.enabled = false;
@@ -141,18 +144,37 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
   // Любое изменение камеры (в т.ч. из OrbitControls/pivot) → один кадр.
   controls.addEventListener('change', requestRender);
 
-  controls.addEventListener('start', () => {
+  // Меши поверхностей .dtm — в lite-режиме временно скрываются на время жеста.
+  const dtmMeshes = [];
+
+  /** Показывает/скрывает все меши поверхностей .dtm. */
+  function setDtmMeshesVisible(v) {
+    for (const m of dtmMeshes) m.visible = v;
+  }
+
+  /** Начало жеста: в lite-режиме снижаем DPR и прячем тяжёлые меши .dtm. */
+  function beginInteraction() {
     interacting = true;
     dampingRunning = true;
-    // На время жеста снижаем DPR до 1 — отклик важнее качества.
-    renderer.setPixelRatio(1);
-  });
+    if (liteNow()) {
+      renderer.setPixelRatio(0.6);
+      setDtmMeshesVisible(false);
+    } else {
+      // На время жеста снижаем DPR до 1 — отклик важнее качества.
+      renderer.setPixelRatio(1);
+    }
+  }
 
-  controls.addEventListener('end', () => {
+  /** Конец жеста: возвращаем видимость .dtm, штатный DPR и один финальный кадр. */
+  function endInteraction() {
     interacting = false;
+    if (liteNow()) setDtmMeshesVisible(true);
     renderer.setPixelRatio(basePixelRatio());
-    requestRender(); // финальный кадр в полном качестве
-  });
+    requestRender();
+  }
+
+  controls.addEventListener('start', beginInteraction);
+  controls.addEventListener('end', endInteraction);
 
   // Материалы поверхностей .dtm по id слоя — для мгновенного изменения
   // цвета и прозрачности без пересборки геометрии и сброса камеры.
@@ -204,7 +226,9 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
       flatShading: true,
       depthWrite: false,
     });
-    content.add(new THREE.Mesh(geom, mat));
+    const mesh = new THREE.Mesh(geom, mat);
+    content.add(mesh);
+    dtmMeshes.push(mesh);
     dtmMats.set(L.id, mat);
   }
 
@@ -267,9 +291,15 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
       const col = new THREE.Color(st.color || '#888888');
 
       const isDrillGroup = g.idx.some(i => pts[i] && pts[i].drill);
-      const drawIdx = (st.kind === 'points' && isDrillGroup)
-        ? g.idx.filter(i => pts[i] && pts[i].drill)
-        : g.idx;
+      let drawIdx;
+      if (st.kind === 'points' && isDrillGroup) {
+        drawIdx = g.idx.filter(i => pts[i] && pts[i].drill);
+      } else if (st.kind === 'line' && liteNow() && g.liteIdx) {
+        // lite-режим: упрощённая полилиния только для отображения (исходные точки не трогаем).
+        drawIdx = g.liteIdx;
+      } else {
+        drawIdx = g.idx;
+      }
       if (!drawIdx.length) continue;
 
       if (st.kind === 'points') {
@@ -366,8 +396,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     if (e.button === 1) {
       panning = true; lastX = e.clientX; lastY = e.clientY; e.preventDefault();
       // Панорамирование средней кнопкой — тоже «жест»: снижаем DPR на время движения.
-      interacting = true; dampingRunning = true;
-      renderer.setPixelRatio(1);
+      beginInteraction();
     }
   });
   canvas.addEventListener('pointermove', e => {
@@ -387,9 +416,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     // pointerleave приходит с button = -1 — завершаем жест и в этом случае.
     if (e.type !== 'pointerleave' && e.button !== 1) return;
     panning = false;
-    interacting = false;
-    renderer.setPixelRatio(basePixelRatio());
-    requestRender();
+    endInteraction();
   };
   canvas.addEventListener('pointerup', endPan);
   canvas.addEventListener('pointerleave', endPan);
@@ -558,6 +585,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
       }
     }
     dtmMats.clear();
+    dtmMeshes.length = 0;
   }
 
   /**
@@ -614,6 +642,8 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
     for (const L of allLayers) {
       if (!L.visible) continue;
       if (L.kind === 'dtm') { buildDtmMesh(L, v, theme); continue; }
+      // В lite-режиме лениво готовим упрощённую геометрию линий.
+      if (liteNow()) ensureLiteGeometry(L);
       buildLayerGeometry(L, v, theme, collarRadius);
     }
 
@@ -685,11 +715,17 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams }) {
         requestAnimationFrame(() => { if (active) resize(); });
       } else {
         pivot.cancel();
-        // Если 3D выключили посреди жеста — возвращаем штатный DPR.
+        // Если 3D выключили посреди жеста — возвращаем штатный DPR и видимость .dtm.
         interacting = false;
         dampingRunning = false;
+        setDtmMeshesVisible(true);
         renderer.setPixelRatio(basePixelRatio());
       }
+    },
+    // Переключение lite-режима на лету: пересчитываем DPR и делаем кадр.
+    setLiteMode() {
+      if (!interacting) renderer.setPixelRatio(basePixelRatio());
+      requestRender();
     },
   };
 }

@@ -78,6 +78,83 @@ export function centroid(P) {
 }
 
 /**
+ * Упрощение полилинии по алгоритму Дугласа–Пекера (итеративно, на стеке —
+ * чтобы не переполнять стек на очень длинных стрингах).
+ * Работает по координатам X, Y (в метрах). Первая и последняя точки
+ * сохраняются всегда. Возвращает подмножество исходных объектов точек.
+ *
+ * @param {Array<{x:number,y:number}>} points исходная полилиния
+ * @param {number} tolerance допуск в метрах
+ * @returns {Array<{x:number,y:number}>} упрощённая полилиния
+ */
+export function simplifyPolyline2D(points, tolerance) {
+  const n = points.length;
+  if (n <= 2) return points.slice();
+  const tol2 = tolerance * tolerance;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const stack = [[0, n - 1]];
+  while (stack.length) {
+    const [first, last] = stack.pop();
+    if (last - first < 2) continue;
+    const ax = points[first].x, ay = points[first].y;
+    const bx = points[last].x, by = points[last].y;
+    const dx = bx - ax, dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    let maxDist2 = -1, maxIdx = -1;
+    for (let i = first + 1; i < last; i++) {
+      const px = points[i].x - ax, py = points[i].y - ay;
+      let d2;
+      if (len2 === 0) {
+        // Вырожденный отрезок: расстояние до точки.
+        d2 = px * px + py * py;
+      } else {
+        // Расстояние от точки до отрезка (с проекцией, ограниченной концами).
+        let t = (px * dx + py * dy) / len2;
+        if (t < 0) t = 0; else if (t > 1) t = 1;
+        const ex = px - t * dx, ey = py - t * dy;
+        d2 = ex * ex + ey * ey;
+      }
+      if (d2 > maxDist2) { maxDist2 = d2; maxIdx = i; }
+    }
+    if (maxDist2 > tol2) {
+      keep[maxIdx] = 1;
+      stack.push([first, maxIdx], [maxIdx, last]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(points[i]);
+  return out;
+}
+
+/**
+ * Лениво строит упрощённую геометрию линий слоя .str для lite-режима.
+ * Для каждой группы-линии с числом точек > 4 сохраняет `g.liteIdx` —
+ * массив индексов в `layer.pts` (подмножество `g.idx`). Исходные `g.idx`
+ * и координаты точек не меняются: расчёты/разрезы/экспорт используют их.
+ * Идемпотентна: повторные вызовы не пересчитывают уже готовые группы.
+ */
+export function ensureLiteGeometry(layer) {
+  if (!layer || !layer.groups || !layer.pts) return;
+  for (const g of layer.groups) {
+    if (g.liteIdx !== undefined) continue;
+    const st = STYLES[g.id];
+    // Явный kind группы (TXT) имеет приоритет; иначе — по стилю стринга.
+    const isLine = g.kind ? g.kind === 'line' : (!st || st.kind === 'line');
+    // Точки (устья скважин и т.п.) не упрощаем — иначе потеряем данные.
+    if (!isLine || g.idx.length <= 4) { g.liteIdx = null; continue; }
+    const P = g.idx.map(i => layer.pts[i]);
+    const simp = simplifyPolyline2D(P, 0.5);
+    if (simp.length >= P.length) { g.liteIdx = null; continue; }
+    // Обратное сопоставление объектов точек → индексы в layer.pts.
+    const pos = new Map();
+    for (let k = 0; k < P.length; k++) pos.set(P[k], k);
+    g.liteIdx = simp.map(p => g.idx[pos.get(p)]);
+  }
+}
+
+/**
  * Ствол скважины по D9 (азимут), D10 (наклон) и глубине:
  *   D23 (факт) имеет приоритет над D4 (проект). Если оба пусты — ствола нет.
  * Соглашения: азимут 0°=север, 90°=восток, по часовой.

@@ -56,7 +56,9 @@
         <path d="M12 3v8"/>
         <path d="m9 8 3 3 3-3"/>
       </svg>
-      <input type="file" id="fileInput" accept=".str,.txt,.pdf,.dtm" multiple>
+      <!-- Без accept: Android WebView / Via Browser иначе не даёт выбрать .str/.dtm.
+           Тип файла определяется в JS по расширению имени. -->
+      <input type="file" id="fileInput" multiple>
     </label>
 
     <label class="chk-icon chk-icon-stack" title="Поменять X/Y местами">
@@ -155,6 +157,14 @@
         <path d="M20 15v4h-4"/>
       </svg>
     </button>
+  </div>
+
+  <!-- Режим контроллера (Lite Mode): максимальная плавность на слабых устройствах -->
+  <div class="toolbar-group" title="Настройки производительности">
+    <label class="chk-icon chk-icon-wide" title="Режим контроллера (Lite Mode) — максимальная плавность">
+      <input type="checkbox" id="liteMode">
+      <span class="btn-label">LITE</span>
+    </label>
   </div>
 
   <!-- Тема — крайняя правая -->

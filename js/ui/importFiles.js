@@ -180,9 +180,7 @@ export function createImportHandler({
           );
           if (target) materializeDtm(layer, target);
           state.layers.push(layer);
-        } else if (ext === 'dwg' || ext === 'dxf') {
-          lastErr = `«${f.name}»: формат не поддерживается`;
-        } else {
+        } else if (ext === 'txt') {
           const text = await readText(f);
           const parsed = parseTxt(text, swap, drawLine);
           state.layers.push({
@@ -190,6 +188,9 @@ export function createImportHandler({
             visible: true, locked: false,
             pts: parsed.pts, groups: parsed.groups,
           });
+        } else {
+          // Неподдерживаемый формат — понятное уведомление вместо попытки парсинга.
+          lastErr = `«${f.name}»: формат не поддерживается (ожидается .str, .dtm, .txt или .pdf)`;
         }
       } catch (err) {
         lastErr = `«${f.name}»: ${err.message}`;
