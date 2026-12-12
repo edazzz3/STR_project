@@ -105,6 +105,57 @@ export function createRender2d({
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
   const liteNow = () => (getLiteMode ? getLiteMode() : false);
 
+  // ---------- Диагностическая плашка времени 2D-рендера (только lite-mode) ----------
+  // Временный инструмент: показывает, сколько времени уходит на JS-этапы рендера
+  // и сколько — до появления кадра (rAF). Если JS мало, а rAF ~6000 мс —
+  // зависание происходит в растеризации GPU/Skia, а не в нашем коде.
+  let diagEl = null;
+  let diagRenderId = 0;
+
+  function ensureDiag() {
+    if (diagEl) return diagEl;
+    const el = document.createElement('div');
+    el.id = 'r2d-diag';
+    el.style.cssText = [
+      'position:fixed', 'left:8px', 'bottom:8px', 'z-index:9999',
+      'pointer-events:none', 'background:rgba(0,0,0,0.8)', 'color:#0f0',
+      'font:11px monospace', 'padding:4px 6px', 'border-radius:4px',
+      'white-space:pre', 'line-height:1.35', 'display:none',
+    ].join(';');
+    document.body.appendChild(el);
+    diagEl = el;
+    return el;
+  }
+
+  function showDiag(text) {
+    const el = ensureDiag();
+    el.textContent = text;
+    el.style.display = 'block';
+  }
+
+  function hideDiag() {
+    if (diagEl) diagEl.style.display = 'none';
+  }
+
+  /**
+   * Публикует результат последнего рендера. Вторая строка — разбивка по этапам,
+   * первая — общее JS-время и время до кадра (rAF). Показываем только последний
+   * рендер: устаревшие rAF-колбэки игнорируются по diagRenderId.
+   */
+  function reportDiag(tStart, m) {
+    const id = ++diagRenderId;
+    const s = m.stats;
+    requestAnimationFrame(() => {
+      if (id !== diagRenderId) return;
+      const tGpu = performance.now() - tStart;
+      const line1 = `JS: ${m.tTotal.toFixed(0)}ms | GPU(rAF): ${tGpu.toFixed(0)}ms`;
+      const line2 = `grid: ${m.tGrid.toFixed(0)}ms | str: ${s.str.toFixed(0)}ms ` +
+        `(${s.seg} seg, ${s.stroke} strk) | dtm: ${m.tDtm.toFixed(0)}ms | ` +
+        `bh: ${s.bh.toFixed(0)}ms | txt: ${s.txt.toFixed(0)}ms`;
+      showDiag(line1 + '\n' + line2);
+    });
+  }
+
   // Текущий предел DPR: в lite-режиме — 1, иначе MAX_DPR.
   const maxDpr = () => (liteNow() ? LITE_DPR : MAX_DPR);
 
@@ -379,7 +430,7 @@ export function createRender2d({
     ctx.restore();
   }
 
-  function drawLayer(L, vb) {
+  function drawLayer(L, vb, stats) {
     const { pts, groups } = L;
     // В lite-режиме лениво готовим упрощённую геометрию линий (только для экрана).
     if (liteNow()) ensureLiteGeometry(L);
@@ -409,6 +460,7 @@ export function createRender2d({
     }
     // Порог пропуска микро-отрезков: в lite-режиме грубее (3.5 px) — меньше вершин.
     const decim = liteNow() ? LITE_DECIM_PX : DECIM_PX;
+    const tStr0 = stats ? performance.now() : 0;
     for (const b of buckets.values()) {
       ctx.strokeStyle = b.color;
       ctx.lineWidth = b.width;
@@ -435,9 +487,11 @@ export function createRender2d({
           ctx.lineTo(sx, sy);
           lastSx = sx; lastSy = sy;
           segCount++;
+          if (stats) stats.seg++;
           if (segCount >= STROKE_CHUNK) {
             // Сбрасываем накопленный путь и продолжаем с текущей точки.
             ctx.stroke();
+            if (stats) stats.stroke++;
             ctx.beginPath();
             ctx.moveTo(sx, sy);
             segCount = 0;
@@ -445,9 +499,12 @@ export function createRender2d({
         }
       }
       ctx.stroke();
+      if (stats) stats.stroke++;
     }
+    if (stats) stats.str += performance.now() - tStr0;
 
     // Подписи в центре контуров (номера стрингов) — только при достаточном масштабе.
+    const tTxt0 = stats ? performance.now() : 0;
     if (showLabels) {
       for (const g of visibleGroups) {
         const st = stOf(g);
@@ -462,7 +519,10 @@ export function createRender2d({
       }
     }
 
+    if (stats) stats.txt += performance.now() - tTxt0;
+
     // Стволы скважин — как раньше, отдельными линиями.
+    const tBh0 = stats ? performance.now() : 0;
     for (const g of visibleGroups) {
       if (!bboxIntersects(g.bbox, vb)) continue;
       const st = stOf(g);
@@ -479,8 +539,10 @@ export function createRender2d({
         ctx.stroke();
       }
     }
+    if (stats) stats.bh += performance.now() - tBh0;
 
     // Pass 1: точки + подписи полей
+    const tTxt1 = stats ? performance.now() : 0;
     for (const g of visibleGroups) {
       const st = stOf(g);
       if (st.kind !== 'points') continue;
@@ -514,6 +576,7 @@ export function createRender2d({
         }
       }
     }
+    if (stats) stats.txt += performance.now() - tTxt1;
 
     // Pass 2: подсветка выбранной точки
     if (highlighted && pts.includes(highlighted)) {
@@ -610,11 +673,19 @@ export function createRender2d({
 
   function draw() {
     if (!enabled) return;
+    // Диагностика включается только в lite-режиме (режим контроллера).
+    const lite = liteNow();
+    const tStart = lite ? performance.now() : 0;
+    const stats = lite ? { str: 0, bh: 0, txt: 0, seg: 0, stroke: 0 } : null;
+
     // DPR мог измениться при переключении lite-режима — синхронизируем буфер.
     syncDpr();
     // Любая полная перерисовка (программное изменение вида, слоёв, темы) отменяет
     // быстрый CSS-transform — иначе картинка окажется сдвинутой дважды.
     if (baseCam) { baseCam = null; transformed = false; cv.style.transform = ''; }
+
+    // Этап 1: очистка фона + подложка PDF (сетка/растр).
+    const tGrid0 = lite ? performance.now() : 0;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
     ctx.fillRect(0, 0, innerWidth, innerHeight);
@@ -624,16 +695,24 @@ export function createRender2d({
       drawPdfLayer(L);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-    // .dtm отображается только в 3D — в 2D не рисуем.
+    const tGrid = lite ? performance.now() - tGrid0 : 0;
+
+    // .dtm отображается только в 3D — в 2D не рисуем, поэтому tDtm всегда 0.
+    const tDtm = 0;
+
     // Видимая область считается один раз на кадр; слои вне экрана пропускаются.
     const vb = viewBounds();
     for (const L of dataLayers()) {
       const b = ensureLayerBbox(L);
       if (!bboxIntersects(b, vb)) continue;
-      drawLayer(L, vb);
+      drawLayer(L, vb, stats);
     }
 
     drawMeasure();
+
+    const tTotal = lite ? performance.now() - tStart : 0;
+    if (lite) reportDiag(tStart, { tGrid, tDtm, tTotal, stats });
+    else hideDiag();
   }
 
   function pickPoint(cx, cy) {
