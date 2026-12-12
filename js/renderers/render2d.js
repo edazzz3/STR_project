@@ -117,64 +117,11 @@ export function createRender2d({
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
   const liteNow = () => (getLiteMode ? getLiteMode() : false);
 
-  // ---------- Диагностическая плашка времени 2D-рендера (только lite-mode) ----------
-  // Временный инструмент: показывает, сколько времени уходит на JS-этапы рендера
-  // и сколько — до появления кадра (rAF). Если JS мало, а rAF ~6000 мс —
-  // зависание происходит в растеризации GPU/Skia, а не в нашем коде.
-  let diagEl = null;
-  let diagRenderId = 0;
-  // Счётчик полных перерисовок (для диагностики: сколько раз сработал рендер за жест).
-  let renderCount = 0;
   // Защита от повторного рендера: несколько синхронных render() за один тик
   // схлопываются в один кадр через requestAnimationFrame.
   let render2dPending = false;
-
-  function ensureDiag() {
-    if (diagEl) return diagEl;
-    const el = document.createElement('div');
-    el.id = 'r2d-diag';
-    el.style.cssText = [
-      'position:fixed', 'left:8px', 'bottom:8px', 'z-index:9999',
-      'pointer-events:none', 'background:rgba(0,0,0,0.8)', 'color:#0f0',
-      'font:11px monospace', 'padding:4px 6px', 'border-radius:4px',
-      // Перенос строк и ограничение по ширине: на узком экране HCE600
-      // длинные строки (bh/txt) не должны обрезаться справа.
-      'white-space:normal', 'max-width:100vw', 'box-sizing:border-box',
-      'line-height:1.35', 'display:none',
-    ].join(';');
-    document.body.appendChild(el);
-    diagEl = el;
-    return el;
-  }
-
-  function showDiag(text) {
-    const el = ensureDiag();
-    el.textContent = text;
-    el.style.display = 'block';
-  }
-
-  function hideDiag() {
-    if (diagEl) diagEl.style.display = 'none';
-  }
-
-  /**
-   * Публикует результат последнего рендера. Вторая строка — разбивка по этапам,
-   * первая — общее JS-время и время до кадра (rAF). Показываем только последний
-   * рендер: устаревшие rAF-колбэки игнорируются по diagRenderId.
-   */
-  function reportDiag(tStart, m) {
-    const id = ++diagRenderId;
-    const s = m.stats;
-    requestAnimationFrame(() => {
-      if (id !== diagRenderId) return;
-      const tGpu = performance.now() - tStart;
-      const line1 = `#${renderCount} | JS: ${m.tTotal.toFixed(0)}ms | GPU(rAF): ${tGpu.toFixed(0)}ms`;
-      const line2 = `grid: ${m.tGrid.toFixed(0)}ms | str: ${s.str.toFixed(0)}ms ` +
-        `(${s.seg} seg, ${s.stroke} strk) | dtm: ${m.tDtm.toFixed(0)}ms | ` +
-        `bh: ${s.bh.toFixed(0)}ms | txt: ${s.txt.toFixed(0)}ms`;
-      showDiag(line1 + '\n' + line2);
-    });
-  }
+  // Флаг отложенного кадра WebGL: не рисуем чаще одного раза за кадр.
+  let webglFramePending = false;
 
   // Текущий предел DPR: в lite-режиме — 1, иначе MAX_DPR.
   const maxDpr = () => (liteNow() ? LITE_DPR : MAX_DPR);
@@ -209,10 +156,9 @@ export function createRender2d({
   // pointermove/touchmove — откладываем обновление до отпускания пальца.
   let gestureActive = false;
   let pendingInfo = null;
-  // Начало жеста: сбрасываем счётчик перерисовок, чтобы в плашке было видно,
-  // сколько раз рендер сработал именно за этот жест.
+  // Начало жеста: помечаем, что идёт движение (для отложенного обновления статуса).
   function beginGesture() {
-    if (!gestureActive) { gestureActive = true; renderCount = 0; }
+    if (!gestureActive) gestureActive = true;
   }
   function info(msg) {
     if (liteNow() && gestureActive) { pendingInfo = msg; return; }
@@ -451,10 +397,11 @@ export function createRender2d({
     const W = innerWidth, H = innerHeight;
     const tx = (baseCam.cx - view.cx) * view.s + W / 2 + view.ox - k * (W / 2 + baseCam.ox);
     const ty = (view.cy - baseCam.cy) * view.s + H / 2 + view.oy - k * (H / 2 + baseCam.oy);
-    const tf = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
-    cv.style.transform = tf;
-    // WebGL-слой двигается синхронно с 2D-канвасом во время жеста.
-    if (webglCanvas) webglCanvas.style.transform = tf;
+    // Верхний прозрачный 2D-канвас двигаем быстрым CSS-transform.
+    cv.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    // WebGL-слой НЕ масштабируем через CSS (иначе линии «мылятся»):
+    // перерисовываем его на GPU в реальном времени, не чаще раза за кадр.
+    scheduleWebglFrame();
     transformed = true;
   }
 
@@ -465,8 +412,8 @@ export function createRender2d({
     baseCam = null;
     transformed = false;
     cv.style.transform = '';
-    if (webglCanvas) webglCanvas.style.transform = '';
     // Одна перерисовка на завершение жеста (render() схлопывает повторы в один кадр).
+    // Она же синхронно обновляет WebGL-слой.
     if (needDraw) render();
     // Жест завершён — можно обновить отложенные текстовые данные.
     gestureActive = false;
@@ -485,7 +432,7 @@ export function createRender2d({
     ctx.restore();
   }
 
-  function drawLayer(L, vb, stats, skipVectors) {
+  function drawLayer(L, vb, skipVectors) {
     const { pts, groups } = L;
     // В lite-режиме лениво готовим упрощённую геометрию линий (только для экрана).
     if (liteNow()) ensureLiteGeometry(L);
@@ -525,7 +472,6 @@ export function createRender2d({
     }
     // Порог пропуска микро-отрезков: в lite-режиме грубее (6 px) — меньше вершин.
     const decim = liteNow() ? LITE_DECIM_PX : DECIM_PX;
-    const tStr0 = stats ? performance.now() : 0;
     for (const b of buckets.values()) {
       ctx.strokeStyle = b.color;
       ctx.lineWidth = b.width;
@@ -552,11 +498,9 @@ export function createRender2d({
           ctx.lineTo(sx, sy);
           lastSx = sx; lastSy = sy;
           segCount++;
-          if (stats) stats.seg++;
           if (segCount >= STROKE_CHUNK) {
             // Сбрасываем накопленный путь и продолжаем с текущей точки.
             ctx.stroke();
-            if (stats) stats.stroke++;
             ctx.beginPath();
             ctx.moveTo(sx, sy);
             segCount = 0;
@@ -564,13 +508,10 @@ export function createRender2d({
         }
       }
       ctx.stroke();
-      if (stats) stats.stroke++;
     }
-    if (stats) stats.str += performance.now() - tStr0;
     }
 
     // Подписи в центре контуров (номера стрингов) — только при достаточном масштабе.
-    const tTxt0 = stats ? performance.now() : 0;
     if (showLabels) {
       for (const g of visibleGroups) {
         const st = stOf(g);
@@ -585,10 +526,7 @@ export function createRender2d({
       }
     }
 
-    if (stats) stats.txt += performance.now() - tTxt0;
-
     // Стволы скважин — как раньше, отдельными линиями (при WebGL их рисует он).
-    const tBh0 = stats ? performance.now() : 0;
     if (!skipVectors) for (const g of visibleGroups) {
       if (!bboxIntersects(g.bbox, vb)) continue;
       const st = stOf(g);
@@ -605,10 +543,7 @@ export function createRender2d({
         ctx.stroke();
       }
     }
-    if (stats) stats.bh += performance.now() - tBh0;
-
     // Pass 1: точки + подписи полей
-    const tTxt1 = stats ? performance.now() : 0;
     for (const g of visibleGroups) {
       const st = stOf(g);
       if (st.kind !== 'points') continue;
@@ -649,8 +584,6 @@ export function createRender2d({
         }
       }
     }
-    if (stats) stats.txt += performance.now() - tTxt1;
-
     // Pass 2: подсветка выбранной точки
     if (highlighted && pts.includes(highlighted)) {
       const hi = pts.indexOf(highlighted);
@@ -745,6 +678,22 @@ export function createRender2d({
   }
 
   /**
+   * Планирует отрисовку WebGL-слоя не чаще одного раза за кадр.
+   * Используется во время жестов: линии и точки двигаются/масштабируются на GPU
+   * мгновенно и остаются чёткими (без CSS-масштабирования).
+   */
+  function scheduleWebglFrame() {
+    if (!webgl || webglFramePending) return;
+    webglFramePending = true;
+    requestAnimationFrame(() => {
+      webglFramePending = false;
+      if (!enabled) return;
+      const bgHex = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
+      webgl.render(view, innerWidth, innerHeight, dpr, bgHex);
+    });
+  }
+
+  /**
    * Планирует полную перерисовку через requestAnimationFrame.
    * Несколько синхронных вызовов render() за один тик (например, pick + commitTransform
    * при отпускании пальца) схлопываются в один кадр — это убирает 3x-зависание.
@@ -760,11 +709,7 @@ export function createRender2d({
 
   function renderNow() {
     if (!enabled) return;
-    renderCount++;
-    // Диагностика включается только в lite-режиме (режим контроллера).
     const lite = liteNow();
-    const tStart = lite ? performance.now() : 0;
-    const stats = lite ? { str: 0, bh: 0, txt: 0, seg: 0, stroke: 0 } : null;
 
     // DPR мог измениться при переключении lite-режима — синхронизируем буфер.
     syncDpr();
@@ -774,11 +719,9 @@ export function createRender2d({
       baseCam = null;
       transformed = false;
       cv.style.transform = '';
-      if (webglCanvas) webglCanvas.style.transform = '';
     }
 
     // Этап 1: очистка фона + подложка PDF (сетка/растр).
-    const tGrid0 = lite ? performance.now() : 0;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const bgHex = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
     const pdfs = pdfLayers();
@@ -798,10 +741,6 @@ export function createRender2d({
       drawPdfLayer(L);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-    const tGrid = lite ? performance.now() - tGrid0 : 0;
-
-    // .dtm отображается только в 3D — в 2D не рисуем, поэтому tDtm всегда 0.
-    const tDtm = 0;
 
     // WebGL: пересобираем буферы только при изменении данных/слоёв/темы/liteMode,
     // затем рисуем кадр. На сдвиге камеры буферы не трогаем.
@@ -825,14 +764,10 @@ export function createRender2d({
     for (const L of dataLayers()) {
       const b = ensureLayerBbox(L);
       if (!bboxIntersects(b, vb)) continue;
-      drawLayer(L, vb, stats, useWebgl);
+      drawLayer(L, vb, useWebgl);
     }
 
     drawMeasure();
-
-    const tTotal = lite ? performance.now() - tStart : 0;
-    if (lite) reportDiag(tStart, { tGrid, tDtm, tTotal, stats });
-    else hideDiag();
   }
 
   function pickPoint(cx, cy) {
