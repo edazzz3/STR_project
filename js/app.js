@@ -61,7 +61,8 @@ function applyTheme(theme) {
   if (r2 && r2.setTheme) r2.setTheme();
   if (r3) {
     if (r3.setTheme) r3.setTheme();
-    if (state.mode3d && r3.build) r3.build(state.layers);
+    // preserveCamera: смена темы не должна сбрасывать текущий ракурс в 3D.
+    if (state.mode3d && r3.build) r3.build(state.layers, { preserveCamera: true });
   }
 }
 

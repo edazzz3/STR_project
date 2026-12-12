@@ -185,7 +185,9 @@ export function createRender2d({
     for (const L of allLayers()) {
       if (!L.visible) continue;
       if (L.kind !== 'str' && L.kind !== 'txt') continue;
-      parts.push(L.id + ':' + (L.pts ? L.pts.length : 0) + ':' + (L.groups ? L.groups.length : 0));
+      // Флаг блокировки входит в ключ: на locked-слое скрытые стринги показываются,
+      // поэтому при блокировке/разблокировке буферы WebGL должны пересобраться.
+      parts.push(L.id + ':' + (L.locked ? 1 : 0) + ':' + (L.pts ? L.pts.length : 0) + ':' + (L.groups ? L.groups.length : 0));
     }
     const hidden = hiddenNow();
     const hs = hidden && hidden.size ? Array.from(hidden).sort().join(',') : '';
@@ -683,11 +685,15 @@ export function createRender2d({
    * мгновенно и остаются чёткими (без CSS-масштабирования).
    */
   function scheduleWebglFrame() {
-    if (!webgl || webglFramePending) return;
+    // При наличии видимой PDF-подложки WebGL-слой не используется (PDF рисуется
+    // на 2D-канвасе поверх него) — кадры во время жестов не планируем.
+    if (!webgl || webglFramePending || pdfLayers().length > 0) return;
     webglFramePending = true;
     requestAnimationFrame(() => {
       webglFramePending = false;
       if (!enabled) return;
+      // Подложка могла появиться между планированием и кадром — тогда пропускаем.
+      if (pdfLayers().length > 0) return;
       const bgHex = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
       webgl.render(view, innerWidth, innerHeight, dpr, bgHex);
     });

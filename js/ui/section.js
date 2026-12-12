@@ -2280,22 +2280,6 @@ export function createSectionModal({ state, renderPlanSheet }) {
     if (exportModal) exportModal.hidden = true;
   }
 
-  /**
-   * Лист разреза для произвольной скважины стринга в заданном масштабе 1:M.
-   * Временно переключает сцену, затем возвращает экран к прежней скважине.
-   */
-  function renderSheetForWell(wellIndex, author, signatureCanvas, scaleDenom) {
-    const prev = selWell.selectedIndex;
-    selWell.selectedIndex = wellIndex;
-    buildScene();
-    const out = renderExportCanvas(author, signatureCanvas, scaleDenom);
-    // Возвращаем экран к той скважине, которую пользователь смотрел.
-    selWell.selectedIndex = prev;
-    buildScene();
-    draw();
-    return out;
-  }
-
   /** Сборка пакета листов и скачивание (PDF или PNG для одного листа). */
   function doExport() {
     if (!ctx) return;
@@ -2335,9 +2319,21 @@ export function createSectionModal({ state, renderPlanSheet }) {
     }
 
     // 2. Разрезы выбранных скважин — в порядке номеров, в общем масштабе.
-    for (const idx of wellIdx) {
-      const canvas = renderSheetForWell(idx, author, sig, sectionScale);
-      if (canvas) pages.push({ canvas, isLandscape: false });
+    // Пакетный экспорт: переключаем скважину и сразу рендерим лист, без
+    // промежуточных buildScene()/draw() на экране — это экономит время и ОЗУ.
+    const prevWellIdx = selWell.selectedIndex;
+    try {
+      for (const idx of wellIdx) {
+        selWell.selectedIndex = idx;
+        buildScene();
+        const canvas = renderExportCanvas(author, sig, sectionScale);
+        if (canvas) pages.push({ canvas, isLandscape: false });
+      }
+    } finally {
+      // Один раз возвращаем экран к той скважине, которую смотрел пользователь.
+      selWell.selectedIndex = prevWellIdx;
+      buildScene();
+      draw();
     }
 
     if (!pages.length) {

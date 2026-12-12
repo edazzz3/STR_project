@@ -208,6 +208,10 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
 
   /** Меш поверхности .dtm (без рёбер). */
   function buildDtmMesh(L, v, theme) {
+    // В lite-режиме («Режим контроллера») поверхность .dtm не строим вовсе:
+    // BufferGeometry на десятки тысяч треугольников съедает десятки МБ ОЗУ
+    // и секунды на сборку. При выключении lite-режима app.js пересоберёт сцену.
+    if (liteNow()) return;
     if (!L.resolved || !L.pts || !L.triangles || !L.triangles.length) return;
     const positions = [];
     for (const tri of L.triangles) {

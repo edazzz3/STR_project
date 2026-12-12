@@ -121,28 +121,36 @@ export function createImportHandler({
           if (!tmpLib) throw new Error('pdf.js не загружен');
           const doc = await tmpLib.getDocument({ data: await f.arrayBuffer() }).promise;
           const pageCount = doc.numPages;
+          // В lite-режиме ограничиваем разрешение растра (экономия ОЗУ на 3 ГБ).
+          const liteMode = document.body.classList.contains('lite-mode');
 
-          let pages = [1];
-          if (pageCount > 1) {
-            const chosen = await pdfPagesModal.open(pageCount);
-            if (!chosen) { continue; }
-            pages = chosen;
-          }
-
-          for (const pageNum of pages) {
-            if (state.layers.length >= MAX_LAYERS) {
-              lastErr = `Достигнут лимит ${MAX_LAYERS} слоёв`;
-              break;
+          try {
+            let pages = [1];
+            if (pageCount > 1) {
+              const chosen = await pdfPagesModal.open(pageCount);
+              if (!chosen) { continue; }
+              pages = chosen;
             }
-            const pdf = await loadPdf(f, pageNum);
-            state.layers.push({
-              id: newLayerId(), kind: 'pdf',
-              name: pageCount > 1 ? `${f.name} (лист ${pageNum})` : f.name,
-              pageNum, pageCount,
-              visible: true, locked: false,
-              canvas: pdf.canvas, width: pdf.width, height: pdf.height,
-              affine: null, userAffine: false,
-            });
+
+            for (const pageNum of pages) {
+              if (state.layers.length >= MAX_LAYERS) {
+                lastErr = `Достигнут лимит ${MAX_LAYERS} слоёв`;
+                break;
+              }
+              // Передаём уже открытый doc — файл не парсится повторно на каждой странице.
+              const pdf = await loadPdf(f, pageNum, { doc, liteMode });
+              state.layers.push({
+                id: newLayerId(), kind: 'pdf',
+                name: pageCount > 1 ? `${f.name} (лист ${pageNum})` : f.name,
+                pageNum, pageCount,
+                visible: true, locked: false,
+                canvas: pdf.canvas, width: pdf.width, height: pdf.height,
+                affine: null, userAffine: false,
+              });
+            }
+          } finally {
+            // Освобождаем память pdf.js после рендера всех выбранных страниц.
+            if (doc.destroy) doc.destroy();
           }
         } else if (ext === 'str') {
           const text = await readText(f);

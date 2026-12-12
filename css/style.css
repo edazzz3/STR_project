@@ -1449,8 +1449,8 @@ button[hidden] { display: none !important; }
   label.switch input:checked + .track::before { left: 6px; }
 
   /* Сайдбар — узкий */
-  #sidebar { width: 15px; }
-  #sidebar.expanded { width: 100px; }
+  #sidebar { width: 28px; }
+  #sidebar.expanded { width: 190px; }
 
   .sidebar-icon-btn { min-height: 34px; }
   .sidebar-icon-btn svg { width: 16px; height: 16px; }

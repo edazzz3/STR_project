@@ -1,6 +1,6 @@
 // Оффлайн-кеширование: app shell — поштучно (один 404 не ломает весь install),
 // CDN-библиотеки — при первом использовании.
-const CACHE = 'str-viewer-v26';
+const CACHE = 'str-viewer-v27';
 const SHELL = [
   './', './index.html', './manifest.json', './css/style.css',
   './js/app.js', './js/state.js',
@@ -14,6 +14,7 @@ const SHELL = [
   './js/parsers/gridDetector.js',
   './js/renderers/render2d.js', './js/renderers/render3d.js', './js/renderers/pivot.js',
   './js/renderers/input.js',
+  './js/render2dWebgl.js', './js/ui/planExport.js',
 ];
 
 self.addEventListener('install', e => {

@@ -6,18 +6,31 @@
 const RENDER_SCALE = 4;
 // Предел по числу пикселей (40 МП ≈ 160 МБ RGBA) — защита от гигантских PDF.
 const MAX_CANVAS_PIXELS = 40_000_000;
+// Ограничения для lite-режима («Режим контроллера», 3 ГБ ОЗУ):
+// вдвое меньший масштаб и в 5 раз меньший лимит пикселей.
+const LITE_RENDER_SCALE = 2;
+const LITE_MAX_CANVAS_PIXELS = 8_000_000;
 
-/** Загружает указанную страницу PDF и рендерит её в canvas. */
-export async function loadPdf(file, pageNum = 1) {
+/**
+ * Загружает указанную страницу PDF и рендерит её в canvas.
+ * opts.doc — уже открытый документ pdf.js (не парсим файл повторно);
+ * opts.liteMode — ограничить разрешение растра для слабых устройств.
+ */
+export async function loadPdf(file, pageNum = 1, opts = {}) {
   const lib = window.pdfjsLib;
   if (!lib) throw new Error('pdf.js не загружен');
-  const doc = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
+  // Если документ уже открыт вызывающим кодом — используем его напрямую.
+  const doc = opts.doc || await lib.getDocument({ data: await file.arrayBuffer() }).promise;
   const page = await doc.getPage(pageNum);
+
+  const lite = opts.liteMode === true;
+  const renderScale = lite ? LITE_RENDER_SCALE : RENDER_SCALE;
+  const maxPixels = lite ? LITE_MAX_CANVAS_PIXELS : MAX_CANVAS_PIXELS;
 
   const natural = page.getViewport({ scale: 1 });
   const naturalPixels = natural.width * natural.height;
-  const maxScale = Math.sqrt(MAX_CANVAS_PIXELS / naturalPixels);
-  const scale = Math.min(RENDER_SCALE, Math.max(1, maxScale));
+  const maxScale = Math.sqrt(maxPixels / naturalPixels);
+  const scale = Math.min(renderScale, Math.max(1, maxScale));
 
   const vp = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
