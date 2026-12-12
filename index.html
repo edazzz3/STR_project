@@ -177,6 +177,8 @@
 
 <!-- Контейнер карты: обрезает канвас, выходящий за экран при CSS-transform во время жеста -->
 <div id="mapWrap">
+  <!-- WebGL-слой под 2D-канвасом: линии .str/.txt, стволы скважин и точки -->
+  <canvas id="canvas2dWebgl"></canvas>
   <canvas id="c"></canvas>
   <canvas id="c3"></canvas>
 </div>

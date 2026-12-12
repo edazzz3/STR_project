@@ -3,6 +3,7 @@
 import { STYLES, DEFAULT_STYLE, ensureLiteGeometry } from '../parsers/strParser.js';
 import { worldToPdf } from '../parsers/pdfOverlay.js';
 import { createInput } from './input.js';
+import { createRender2dWebgl } from '../render2dWebgl.js';
 
 const FONT = '"Times New Roman", Times, serif';
 const TXT_STYLE = { kind: 'points', color: '#d02020', size: 3 };
@@ -91,6 +92,12 @@ export function createRender2d({
   onTap,
 }) {
   const ctx = cv.getContext('2d');
+  // WebGL-слой под 2D-канвасом: линии, стволы скважин и точки.
+  // Если WebGL недоступен — webgl === null, работает запасной Canvas 2D.
+  const webglCanvas = document.getElementById('canvas2dWebgl');
+  const webgl = createRender2dWebgl(webglCanvas);
+  // Ключ актуальности буферов WebGL: пересобираем только при изменении данных/слоёв/темы/liteMode.
+  let webglKey = '';
   let dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
   const view = { s: 1, cx: 0, cy: 0, ox: 0, oy: 0 };
   let enabled = true;
@@ -182,12 +189,20 @@ export function createRender2d({
     const want = Math.min(window.devicePixelRatio || 1, maxDpr());
     const w = Math.round(innerWidth * want);
     const h = Math.round(innerHeight * want);
-    if (want === dpr && cv.width === w && cv.height === h) return;
+    const wglOk = !webglCanvas || (webglCanvas.width === w && webglCanvas.height === h);
+    if (want === dpr && cv.width === w && cv.height === h && wglOk) return;
     dpr = want;
     cv.width = w;
     cv.height = h;
     cv.style.width = innerWidth + 'px';
     cv.style.height = innerHeight + 'px';
+    // Синхронно держим размер WebGL-слоя: он должен совпадать с 2D-канвасом.
+    if (webglCanvas) {
+      webglCanvas.width = w;
+      webglCanvas.height = h;
+      webglCanvas.style.width = innerWidth + 'px';
+      webglCanvas.style.height = innerHeight + 'px';
+    }
   }
 
   // В lite-режиме не трогаем текстовые DOM-элементы (статус-строку) на каждом
@@ -213,6 +228,23 @@ export function createRender2d({
   const allLayers = () => getLayers() || [];
   const pdfLayers = () => allLayers().filter(L => L.kind === 'pdf' && L.visible && L.affine);
   const dataLayers = () => allLayers().filter(L => (L.kind === 'str' || L.kind === 'txt') && L.visible);
+
+  /**
+   * Ключ актуальности WebGL-буферов. Меняется при изменении состава видимых
+   * слоёв, скрытых стрингов, темы, lite-режима и DPR — тогда буферы пересобираются.
+   * На сдвиге камеры ключ не меняется, поэтому updateBuffers не вызывается.
+   */
+  function webglDataKey() {
+    const parts = [];
+    for (const L of allLayers()) {
+      if (!L.visible) continue;
+      if (L.kind !== 'str' && L.kind !== 'txt') continue;
+      parts.push(L.id + ':' + (L.pts ? L.pts.length : 0) + ':' + (L.groups ? L.groups.length : 0));
+    }
+    const hidden = hiddenNow();
+    const hs = hidden && hidden.size ? Array.from(hidden).sort().join(',') : '';
+    return parts.join('|') + '#' + hs + '#' + themeNow() + '#' + (liteNow() ? 1 : 0) + '#' + dpr;
+  }
 
   /** Скрыт ли стринг g в слое L? На заблокированных слоях — никогда. */
   function isStreamHidden(g, L) {
@@ -419,7 +451,10 @@ export function createRender2d({
     const W = innerWidth, H = innerHeight;
     const tx = (baseCam.cx - view.cx) * view.s + W / 2 + view.ox - k * (W / 2 + baseCam.ox);
     const ty = (view.cy - baseCam.cy) * view.s + H / 2 + view.oy - k * (H / 2 + baseCam.oy);
-    cv.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    const tf = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    cv.style.transform = tf;
+    // WebGL-слой двигается синхронно с 2D-канвасом во время жеста.
+    if (webglCanvas) webglCanvas.style.transform = tf;
     transformed = true;
   }
 
@@ -430,6 +465,7 @@ export function createRender2d({
     baseCam = null;
     transformed = false;
     cv.style.transform = '';
+    if (webglCanvas) webglCanvas.style.transform = '';
     // Одна перерисовка на завершение жеста (render() схлопывает повторы в один кадр).
     if (needDraw) render();
     // Жест завершён — можно обновить отложенные текстовые данные.
@@ -449,7 +485,7 @@ export function createRender2d({
     ctx.restore();
   }
 
-  function drawLayer(L, vb, stats) {
+  function drawLayer(L, vb, stats, skipVectors) {
     const { pts, groups } = L;
     // В lite-режиме лениво готовим упрощённую геометрию линий (только для экрана).
     if (liteNow()) ensureLiteGeometry(L);
@@ -468,7 +504,9 @@ export function createRender2d({
     const showLabels = !labelsTooDense(L) && !(liteNow() && view.s < LITE_LABEL_MIN_SCALE);
 
     // Pass 0: линии — батчинг по (цвет, толщина): один путь и один stroke на группу стилей.
+    // При активном WebGL-слое линии рисует он — здесь пропускаем.
     const buckets = new Map();
+    if (!skipVectors) {
     for (const g of visibleGroups) {
       const st = stOf(g);
       if (st.kind !== 'line') continue;
@@ -529,6 +567,7 @@ export function createRender2d({
       if (stats) stats.stroke++;
     }
     if (stats) stats.str += performance.now() - tStr0;
+    }
 
     // Подписи в центре контуров (номера стрингов) — только при достаточном масштабе.
     const tTxt0 = stats ? performance.now() : 0;
@@ -548,9 +587,9 @@ export function createRender2d({
 
     if (stats) stats.txt += performance.now() - tTxt0;
 
-    // Стволы скважин — как раньше, отдельными линиями.
+    // Стволы скважин — как раньше, отдельными линиями (при WebGL их рисует он).
     const tBh0 = stats ? performance.now() : 0;
-    for (const g of visibleGroups) {
+    if (!skipVectors) for (const g of visibleGroups) {
       if (!bboxIntersects(g.bbox, vb)) continue;
       const st = stOf(g);
       for (const i of g.idx) {
@@ -577,17 +616,24 @@ export function createRender2d({
 
       const isDrillGroup = g.idx.some(i => pts[i].drill);
 
-      ctx.fillStyle = st.color;
+      // Точки рисует WebGL-слой — здесь только подписи полей.
+      if (!skipVectors) {
+        ctx.fillStyle = st.color;
+        for (const i of g.idx) {
+          const p = pts[i];
+          if (isDrillGroup && !p.drill) continue;
+          const [sx, sy] = toScreen(p);
+          ctx.beginPath();
+          ctx.arc(sx, sy, st.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (!showLabels) continue;
       for (const i of g.idx) {
         const p = pts[i];
         if (isDrillGroup && !p.drill) continue;
-
         const [sx, sy] = toScreen(p);
-        ctx.beginPath();
-        ctx.arc(sx, sy, st.size, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (!showLabels) continue;
         const { fields, round } = labelsFor(p, g, hasLine);
         if (fields.length) {
           ctx.font = `12px ${FONT}`;
@@ -724,16 +770,31 @@ export function createRender2d({
     syncDpr();
     // Любая полная перерисовка (программное изменение вида, слоёв, темы) отменяет
     // быстрый CSS-transform — иначе картинка окажется сдвинутой дважды.
-    if (baseCam) { baseCam = null; transformed = false; cv.style.transform = ''; }
+    if (baseCam) {
+      baseCam = null;
+      transformed = false;
+      cv.style.transform = '';
+      if (webglCanvas) webglCanvas.style.transform = '';
+    }
 
     // Этап 1: очистка фона + подложка PDF (сетка/растр).
     const tGrid0 = lite ? performance.now() : 0;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
-    ctx.fillRect(0, 0, innerWidth, innerHeight);
+    const bgHex = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
+    const pdfs = pdfLayers();
+    // WebGL-слой используется, только когда нет PDF-подложек: PDF рисуется на
+    // 2D-канвасе поверх WebGL и иначе перекрыл бы линии/точки.
+    const useWebgl = !!webgl && pdfs.length === 0;
+    if (useWebgl) {
+      // Фон и векторы рисует WebGL — 2D-канвас остаётся прозрачным.
+      ctx.clearRect(0, 0, innerWidth, innerHeight);
+    } else {
+      ctx.fillStyle = bgHex;
+      ctx.fillRect(0, 0, innerWidth, innerHeight);
+    }
     ctx.lineJoin = 'round';
 
-    for (const L of pdfLayers()) {
+    for (const L of pdfs) {
       drawPdfLayer(L);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
@@ -742,12 +803,29 @@ export function createRender2d({
     // .dtm отображается только в 3D — в 2D не рисуем, поэтому tDtm всегда 0.
     const tDtm = 0;
 
+    // WebGL: пересобираем буферы только при изменении данных/слоёв/темы/liteMode,
+    // затем рисуем кадр. На сдвиге камеры буферы не трогаем.
+    if (useWebgl) {
+      const key = webglDataKey();
+      if (key !== webglKey) {
+        if (lite) for (const L of dataLayers()) ensureLiteGeometry(L);
+        webgl.updateBuffers(dataLayers(), {
+          getStyle: styleFor,
+          isStreamHidden,
+          liteMode: lite,
+          dpr,
+        });
+        webglKey = key;
+      }
+      webgl.render(view, innerWidth, innerHeight, dpr, bgHex);
+    }
+
     // Видимая область считается один раз на кадр; слои вне экрана пропускаются.
     const vb = viewBounds();
     for (const L of dataLayers()) {
       const b = ensureLayerBbox(L);
       if (!bboxIntersects(b, vb)) continue;
-      drawLayer(L, vb, stats);
+      drawLayer(L, vb, stats, useWebgl);
     }
 
     drawMeasure();
@@ -892,6 +970,12 @@ export function createRender2d({
     setMeasureMode,
     isMeasureActive: () => measureActive,
     setTheme() { render(); },
-    setEnabled(v) { enabled = v; cv.style.display = v ? 'block' : 'none'; if (v) resize(); },
+    setEnabled(v) {
+      enabled = v;
+      cv.style.display = v ? 'block' : 'none';
+      // WebGL-слой скрывается вместе с 2D-канвасом.
+      if (webglCanvas) webglCanvas.style.display = v ? 'block' : 'none';
+      if (v) resize();
+    },
   };
 }

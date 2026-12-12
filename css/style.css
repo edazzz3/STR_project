@@ -312,6 +312,17 @@ label.switch input:checked + .track::after {
   /* Аппаратный transform во время панорамирования/зума: точка отсчёта — левый верх. */
   transform-origin: 0 0; will-change: transform;
 }
+/* WebGL-слой под 2D-канвасом: рисует линии, стволы и точки.
+   Не перехватывает события — жесты обрабатывает #c. */
+#canvas2dWebgl {
+  position: fixed; inset: 0; width: 100%; height: 100%;
+  pointer-events: none; z-index: 0; transform-origin: 0 0;
+  will-change: transform;
+}
+/* Основной 2D-канвас прозрачный: снизу просвечивает WebGL-слой. */
+#c {
+  position: relative; z-index: 1; background: transparent;
+}
 #c3 { display: none; }
 
 /* ── Loader ──────────────────────────────────────── */
