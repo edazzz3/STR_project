@@ -770,17 +770,46 @@ export function createRender2d({
     drawMeasure();
   }
 
+  /**
+   * Мгновенный поиск ближайшей точки к тапу (cx, cy).
+   * Работает в мировых координатах: вместо перебора всех точек слоя с toScreen()
+   * и Math.hypot() строится крошечный квадрат поиска и точки отсекаются
+   * скалярными сравнениями. Скрытые стринги проверяются по группам (без Set).
+   */
   function pickPoint(cx, cy) {
-    let best = null, bd = 18;
+    const w = toWorld(cx, cy);
+    // Радиус поиска 18 px, переведённый в метры.
+    const rWorld = 18 / view.s;
+    const box = {
+      minX: w.x - rWorld, maxX: w.x + rWorld,
+      minY: w.y - rWorld, maxY: w.y + rWorld,
+    };
+    let best = null;
+    let bestDistSq = rWorld * rWorld;
+
     for (const L of dataLayers()) {
       if (L.locked) continue;
-      const skip = hiddenPtIdx(L);
-      for (let i = 0; i < L.pts.length; i++) {
-        if (skip.has(i)) continue;
-        const p = L.pts[i];
-        const [sx, sy] = toScreen(p);
-        const d = Math.hypot(sx - cx, sy - cy);
-        if (d < bd) { bd = d; best = p; }
+      // Слой целиком вне квадрата поиска — пропускаем без перебора точек.
+      if (!bboxIntersects(ensureLayerBbox(L), box)) continue;
+
+      for (const g of L.groups) {
+        if (isStreamHidden(g, L)) continue;
+        if (!bboxIntersects(g.bbox, box)) continue;
+
+        // Группы-скважины: в отрисовке показываются только точки с drill.
+        const isDrillGroup = g.idx.some(i => L.pts[i] && L.pts[i].drill);
+
+        for (let k = 0; k < g.idx.length; k++) {
+          const p = L.pts[g.idx[k]];
+          if (!p) continue;
+          if (isDrillGroup && !p.drill) continue;
+          // Быстрое отсечение по прямоугольнику поиска (без аллокаций).
+          if (p.x < box.minX || p.x > box.maxX || p.y < box.minY || p.y > box.maxY) continue;
+          const dx = p.x - w.x;
+          const dy = p.y - w.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq < bestDistSq) { bestDistSq = dSq; best = p; }
+        }
       }
     }
     return best;

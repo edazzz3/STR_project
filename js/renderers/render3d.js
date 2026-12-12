@@ -483,7 +483,8 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
     });
     measureGroup.add(new THREE.Points(mGeom, mMat));
 
-    if (!measureP2) return;
+    // Первая точка уже добавлена — просим кадр, чтобы она сразу появилась.
+    if (!measureP2) { requestRender(); return; }
 
     const line = createFatLine([measureP1, measureP2], MS_COLOR, 2);
     measureGroup.add(line);
@@ -493,49 +494,86 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
     requestRender();
   }
 
+  // Переиспользуемая матрица вид-проекции: не аллоцируем на каждый тап.
+  const _vpMatrix = new THREE.Matrix4();
+
+  /**
+   * Мгновенный поиск ближайшей к тапу вершины в 3D.
+   * Матрица вид-проекции считается один раз, координаты читаются напрямую
+   * из плоских массивов геометрии и проецируются через её 16 элементов —
+   * без Vector3.clone().project() и без аллокаций в цикле.
+   */
   function pickMeasurePoint(clientX, clientY) {
     // Во время вращения/панорамирования не тратим время на перебор точек.
     if (interacting) return null;
     const rect = canvas.getBoundingClientRect();
-    let best = null, bestD = PICK_RADIUS_PX;
+    let bestD = PICK_RADIUS_PX;
+    let bestDSq = PICK_RADIUS_PX * PICK_RADIUS_PX;
+    let bestX = 0, bestY = 0, bestZ = 0;
+    let found = false;
 
-    const v = new THREE.Vector3();
+    // Один раз вычисляем viewProjectionMatrix и достаём её 16 чисел.
+    camera.updateMatrixWorld();
+    const vp = _vpMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const e = vp.elements;
+    const e0 = e[0], e1 = e[1], e2 = e[2], e3 = e[3];
+    const e4 = e[4], e5 = e[5], e6 = e[6], e7 = e[7];
+    const e8 = e[8], e9 = e[9], e10 = e[10], e11 = e[11];
+    const e12 = e[12], e13 = e[13], e14 = e[14], e15 = e[15];
 
-    function processWorldPoint(worldPt) {
-      const ndc = worldPt.clone().project(camera);
-      if (ndc.z < -1 || ndc.z > 1) return;
-      const sx = (ndc.x * 0.5 + 0.5) * rect.width + rect.left;
-      const sy = (-ndc.y * 0.5 + 0.5) * rect.height + rect.top;
-      const d = Math.hypot(sx - clientX, sy - clientY);
-      if (d < bestD) { bestD = d; best = worldPt.clone(); }
+    // Проверка одной вершины (x, y, z) — только скалярные операции.
+    function testPoint(x, y, z) {
+      const w = e3 * x + e7 * y + e11 * z + e15;
+      if (w <= 0) return; // за камерой
+      const invW = 1 / w;
+      const ndcZ = (e2 * x + e6 * y + e10 * z + e14) * invW;
+      if (ndcZ < -1 || ndcZ > 1) return;
+      const sx = ((e0 * x + e4 * y + e8 * z + e12) * invW * 0.5 + 0.5) * rect.width + rect.left;
+      const dx = sx - clientX;
+      if (dx > bestD || dx < -bestD) return; // отсекаем до расчёта sy
+      const sy = (-(e1 * x + e5 * y + e9 * z + e13) * invW * 0.5 + 0.5) * rect.height + rect.top;
+      const dy = sy - clientY;
+      if (dy > bestD || dy < -bestD) return;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDSq) {
+        bestDSq = dSq;
+        bestD = Math.sqrt(dSq);
+        bestX = x; bestY = y; bestZ = z;
+        found = true;
+      }
     }
 
     content.traverse(o => {
       if (o.isPoints && o.geometry && o.geometry.attributes.position) {
-        const attr = o.geometry.attributes.position;
-        for (let i = 0; i < attr.count; i++) {
-          v.fromBufferAttribute(attr, i);
-          processWorldPoint(v);
+        const arr = o.geometry.attributes.position.array;
+        for (let i = 0; i < arr.length; i += 3) {
+          testPoint(arr[i], arr[i + 1], arr[i + 2]);
         }
       } else if (o.isLineSegments && o.geometry && o.geometry.attributes.position) {
         // Склеенные линии слоя: вершины идут парами (начало/конец отрезка).
-        const attr = o.geometry.attributes.position;
-        for (let i = 0; i < attr.count; i++) {
-          v.fromBufferAttribute(attr, i);
-          processWorldPoint(v);
+        // Конец предыдущего отрезка совпадает с началом следующего — дубликаты пропускаем.
+        const arr = o.geometry.attributes.position.array;
+        let prevX = NaN, prevY = NaN, prevZ = NaN;
+        for (let i = 0; i < arr.length; i += 3) {
+          const x = arr[i], y = arr[i + 1], z = arr[i + 2];
+          if (x === prevX && y === prevY && z === prevZ) continue;
+          prevX = x; prevY = y; prevZ = z;
+          testPoint(x, y, z);
         }
       } else if (o.isLine2 && o.geometry) {
         const start = o.geometry.getAttribute('instanceStart');
         const end = o.geometry.getAttribute('instanceEnd');
         if (start && end) {
           for (let i = 0; i < start.count; i++) {
-            processWorldPoint(new THREE.Vector3(start.getX(i), start.getY(i), start.getZ(i)));
-            processWorldPoint(new THREE.Vector3(end.getX(i), end.getY(i), end.getZ(i)));
+            testPoint(start.getX(i), start.getY(i), start.getZ(i));
+            testPoint(end.getX(i), end.getY(i), end.getZ(i));
           }
         }
       }
     });
-    return best;
+
+    // Единственная аллокация Vector3 — только если точка нашлась.
+    return found ? new THREE.Vector3(bestX, bestY, bestZ) : null;
   }
 
   function handleMeasureTap(clientX, clientY) {
