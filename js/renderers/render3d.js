@@ -67,8 +67,9 @@ function makeCircleTexture() {
 
 export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, getLiteMode }) {
   const liteNow = () => (getLiteMode ? getLiteMode() : false);
-  // В lite-режиме отключаем сглаживание (MSAA) — заметная экономия GPU на слабых устройствах.
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: !liteNow() });
+  // Сглаживание (MSAA) включено всегда: без него линии .str рассыпаются
+  // на «лесенки» (эффект 144p). В lite-режиме нагрузка и так мала — .dtm скрыты.
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   // Ограничиваем DPR: на retina-экранах полный DPR (2–3) даёт 4–9× пикселей
   // и роняет FPS. 1.5 — компромисс между качеством картинки и скоростью.
   const BASE_DPR = 1.5;
@@ -144,7 +145,8 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
   // Любое изменение камеры (в т.ч. из OrbitControls/pivot) → один кадр.
   controls.addEventListener('change', requestRender);
 
-  // Меши поверхностей .dtm — в lite-режиме временно скрываются на время жеста.
+  // Меши поверхностей .dtm. В lite-режиме они полностью скрыты (visible=false)
+  // на всё время действия режима, а не только на время жеста.
   const dtmMeshes = [];
 
   /** Показывает/скрывает все меши поверхностей .dtm. */
@@ -152,23 +154,29 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
     for (const m of dtmMeshes) m.visible = v;
   }
 
-  /** Начало жеста: в lite-режиме снижаем DPR и прячем тяжёлые меши .dtm. */
+  /**
+   * Начало жеста. В lite-режиме DPR стабилен (1.0) и .dtm уже скрыты —
+   * ничего не меняем, чтобы не было «прыжка» качества и мерцания.
+   */
   function beginInteraction() {
     interacting = true;
     dampingRunning = true;
     if (liteNow()) {
-      renderer.setPixelRatio(0.6);
-      setDtmMeshesVisible(false);
+      // Стабильный DPR 1.0 и в покое, и при вращении.
+      renderer.setPixelRatio(1.0);
     } else {
       // На время жеста снижаем DPR до 1 — отклик важнее качества.
       renderer.setPixelRatio(1);
     }
   }
 
-  /** Конец жеста: возвращаем видимость .dtm, штатный DPR и один финальный кадр. */
+  /**
+   * Конец жеста: возвращаем штатный DPR и один финальный кадр.
+   * Видимость .dtm здесь НЕ трогаем: в lite-режиме они остаются скрытыми,
+   * вне lite — были видимыми всё время.
+   */
   function endInteraction() {
     interacting = false;
-    if (liteNow()) setDtmMeshesVisible(true);
     renderer.setPixelRatio(basePixelRatio());
     requestRender();
   }
@@ -227,6 +235,8 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
       depthWrite: false,
     });
     const mesh = new THREE.Mesh(geom, mat);
+    // В lite-режиме поверхность .dtm не показываем вовсе.
+    mesh.visible = !liteNow();
     content.add(mesh);
     dtmMeshes.push(mesh);
     dtmMats.set(L.id, mat);
@@ -715,16 +725,20 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
         requestAnimationFrame(() => { if (active) resize(); });
       } else {
         pivot.cancel();
-        // Если 3D выключили посреди жеста — возвращаем штатный DPR и видимость .dtm.
+        // Если 3D выключили посреди жеста — возвращаем штатный DPR.
+        // Видимость .dtm — по lite-режиму (в lite они всегда скрыты).
         interacting = false;
         dampingRunning = false;
-        setDtmMeshesVisible(true);
+        setDtmMeshesVisible(!liteNow());
         renderer.setPixelRatio(basePixelRatio());
       }
     },
-    // Переключение lite-режима на лету: пересчитываем DPR и делаем кадр.
+    // Переключение lite-режима на лету: пересчитываем DPR и видимость .dtm.
     setLiteMode() {
       if (!interacting) renderer.setPixelRatio(basePixelRatio());
+      // В lite-режиме поверхности .dtm полностью скрыты; при выключении —
+      // возвращаем видимость согласно галочкам слоёв (в сцене только видимые слои).
+      setDtmMeshesVisible(!liteNow());
       requestRender();
     },
   };

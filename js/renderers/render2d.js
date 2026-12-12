@@ -22,6 +22,15 @@ const VIEW_PAD = 48;
 const LABEL_MIN_SPACING = 14;
 // Ограничение DPR: на мобильных (DPR 3–4) это в разы снижает число пикселей без потери чёткости.
 const MAX_DPR = 1.5;
+// В lite-режиме DPR жёстко ограничен 1 — вдвое меньше пикселей на мобильных GPU.
+const LITE_DPR = 1;
+// Порог пропуска микро-отрезков (screen-space decimation), px.
+const DECIM_PX = 1.5;
+const LITE_DECIM_PX = 3.5;
+// Максимум отрезков в одном Path перед принудительным stroke().
+// Один гигантский путь вызывает многосекундный зависон при растеризации
+// на мобильных GPU (PowerVR / Skia), поэтому батч режется на чанки.
+const STROKE_CHUNK = 500;
 
 const fmtZ = z => String(Number((+z).toFixed(3)));
 const fmtShort = v => {
@@ -95,6 +104,27 @@ export function createRender2d({
   const themeNow = () => (getTheme ? getTheme() : 'light');
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
   const liteNow = () => (getLiteMode ? getLiteMode() : false);
+
+  // Текущий предел DPR: в lite-режиме — 1, иначе MAX_DPR.
+  const maxDpr = () => (liteNow() ? LITE_DPR : MAX_DPR);
+
+  /**
+   * Синхронизирует размер буфера канваса с текущим DPR.
+   * В lite-режиме DPR = 1 (вдвое меньше пикселей), при выходе — обратно.
+   * Меняет cv.width/height только при реальном изменении, чтобы не сбрасывать
+   * контекст на каждом кадре.
+   */
+  function syncDpr() {
+    const want = Math.min(window.devicePixelRatio || 1, maxDpr());
+    const w = Math.round(innerWidth * want);
+    const h = Math.round(innerHeight * want);
+    if (want === dpr && cv.width === w && cv.height === h) return;
+    dpr = want;
+    cv.width = w;
+    cv.height = h;
+    cv.style.width = innerWidth + 'px';
+    cv.style.height = innerHeight + 'px';
+  }
 
   // В lite-режиме не трогаем текстовые DOM-элементы (статус-строку) на каждом
   // pointermove/touchmove — откладываем обновление до отпускания пальца.
@@ -238,12 +268,8 @@ export function createRender2d({
   }
 
   function resize() {
-    // DPR пересчитываем при каждом изменении размера и ограничиваем сверху.
-    dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    cv.width = Math.round(innerWidth * dpr);
-    cv.height = Math.round(innerHeight * dpr);
-    cv.style.width = innerWidth + 'px';
-    cv.style.height = innerHeight + 'px';
+    // DPR пересчитываем при каждом изменении размера (с учётом lite-режима).
+    syncDpr();
     draw();
   }
 
@@ -381,26 +407,41 @@ export function createRender2d({
       if (!b) { b = { color: st.color, width, groups: [] }; buckets.set(key, b); }
       b.groups.push(g);
     }
+    // Порог пропуска микро-отрезков: в lite-режиме грубее (3.5 px) — меньше вершин.
+    const decim = liteNow() ? LITE_DECIM_PX : DECIM_PX;
     for (const b of buckets.values()) {
       ctx.strokeStyle = b.color;
       ctx.lineWidth = b.width;
       ctx.beginPath();
+      // Счётчик отрезков в текущем Path: каждые STROKE_CHUNK — принудительный
+      // stroke() + beginPath(), чтобы не растеризовывать один гигантский путь.
+      let segCount = 0;
       for (const g of b.groups) {
         // В lite-режиме рисуем упрощённую полилинию (исходные точки не трогаем).
         const idx = (liteNow() && g.liteIdx) ? g.liteIdx : g.idx;
         const n = idx.length;
         let lastSx = 0, lastSy = 0;
+        let started = false;
         for (let k = 0; k < n; k++) {
           const [sx, sy] = toScreen(pts[idx[k]]);
-          if (k === 0) {
+          if (!started) {
             ctx.moveTo(sx, sy);
             lastSx = sx; lastSy = sy;
+            started = true;
             continue;
           }
-          // Пропуск микро-отрезков: точка ближе 1.5 px по обеим осям (кроме последней).
-          if (k < n - 1 && Math.abs(sx - lastSx) < 1.5 && Math.abs(sy - lastSy) < 1.5) continue;
+          // Пропуск микро-отрезков: точка ближе decim px по обеим осям (кроме последней).
+          if (k < n - 1 && Math.abs(sx - lastSx) < decim && Math.abs(sy - lastSy) < decim) continue;
           ctx.lineTo(sx, sy);
           lastSx = sx; lastSy = sy;
+          segCount++;
+          if (segCount >= STROKE_CHUNK) {
+            // Сбрасываем накопленный путь и продолжаем с текущей точки.
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            segCount = 0;
+          }
         }
       }
       ctx.stroke();
@@ -569,6 +610,8 @@ export function createRender2d({
 
   function draw() {
     if (!enabled) return;
+    // DPR мог измениться при переключении lite-режима — синхронизируем буфер.
+    syncDpr();
     // Любая полная перерисовка (программное изменение вида, слоёв, темы) отменяет
     // быстрый CSS-transform — иначе картинка окажется сдвинутой дважды.
     if (baseCam) { baseCam = null; transformed = false; cv.style.transform = ''; }

@@ -29,7 +29,7 @@ const liteEl = $('liteMode');
 const isLiteMode = () => document.body.classList.contains('lite-mode');
 
 // Восстанавливаем сохранённое состояние при старте — ДО создания рендеров,
-// чтобы WebGLRenderer сразу создался с antialias:false в lite-режиме.
+// чтобы 2D/3D сразу учли lite-режим (DPR, скрытие .dtm).
 const liteInitial = localStorage.getItem(LITE_KEY) === '1';
 document.body.classList.toggle('lite-mode', liteInitial);
 if (liteEl) liteEl.checked = liteInitial;
