@@ -26,7 +26,12 @@ const MAX_DPR = 1.5;
 const LITE_DPR = 1;
 // Порог пропуска микро-отрезков (screen-space decimation), px.
 const DECIM_PX = 1.5;
-const LITE_DECIM_PX = 3.5;
+// В lite-режиме шаг грубее (6 px) — заметно меньше вершин на мобильном GPU.
+const LITE_DECIM_PX = 6;
+// В lite-режиме подписи не рисуем, пока масштаб мельче 5 px/м (текст — самый дорогой этап).
+const LITE_LABEL_MIN_SCALE = 5;
+// В lite-режиме стринг, занимающий на экране < 5 px по обеим осям, не рисуем вовсе.
+const LITE_MIN_STR_PX = 5;
 // Максимум отрезков в одном Path перед принудительным stroke().
 // Один гигантский путь вызывает многосекундный зависон при растеризации
 // на мобильных GPU (PowerVR / Skia), поэтому батч режется на чанки.
@@ -111,6 +116,11 @@ export function createRender2d({
   // зависание происходит в растеризации GPU/Skia, а не в нашем коде.
   let diagEl = null;
   let diagRenderId = 0;
+  // Счётчик полных перерисовок (для диагностики: сколько раз сработал рендер за жест).
+  let renderCount = 0;
+  // Защита от повторного рендера: несколько синхронных render() за один тик
+  // схлопываются в один кадр через requestAnimationFrame.
+  let render2dPending = false;
 
   function ensureDiag() {
     if (diagEl) return diagEl;
@@ -120,7 +130,10 @@ export function createRender2d({
       'position:fixed', 'left:8px', 'bottom:8px', 'z-index:9999',
       'pointer-events:none', 'background:rgba(0,0,0,0.8)', 'color:#0f0',
       'font:11px monospace', 'padding:4px 6px', 'border-radius:4px',
-      'white-space:pre', 'line-height:1.35', 'display:none',
+      // Перенос строк и ограничение по ширине: на узком экране HCE600
+      // длинные строки (bh/txt) не должны обрезаться справа.
+      'white-space:normal', 'max-width:100vw', 'box-sizing:border-box',
+      'line-height:1.35', 'display:none',
     ].join(';');
     document.body.appendChild(el);
     diagEl = el;
@@ -148,7 +161,7 @@ export function createRender2d({
     requestAnimationFrame(() => {
       if (id !== diagRenderId) return;
       const tGpu = performance.now() - tStart;
-      const line1 = `JS: ${m.tTotal.toFixed(0)}ms | GPU(rAF): ${tGpu.toFixed(0)}ms`;
+      const line1 = `#${renderCount} | JS: ${m.tTotal.toFixed(0)}ms | GPU(rAF): ${tGpu.toFixed(0)}ms`;
       const line2 = `grid: ${m.tGrid.toFixed(0)}ms | str: ${s.str.toFixed(0)}ms ` +
         `(${s.seg} seg, ${s.stroke} strk) | dtm: ${m.tDtm.toFixed(0)}ms | ` +
         `bh: ${s.bh.toFixed(0)}ms | txt: ${s.txt.toFixed(0)}ms`;
@@ -181,6 +194,11 @@ export function createRender2d({
   // pointermove/touchmove — откладываем обновление до отпускания пальца.
   let gestureActive = false;
   let pendingInfo = null;
+  // Начало жеста: сбрасываем счётчик перерисовок, чтобы в плашке было видно,
+  // сколько раз рендер сработал именно за этот жест.
+  function beginGesture() {
+    if (!gestureActive) { gestureActive = true; renderCount = 0; }
+  }
   function info(msg) {
     if (liteNow() && gestureActive) { pendingInfo = msg; return; }
     onInfo(msg);
@@ -321,7 +339,7 @@ export function createRender2d({
   function resize() {
     // DPR пересчитываем при каждом изменении размера (с учётом lite-режима).
     syncDpr();
-    draw();
+    render();
   }
 
   function bounds() {
@@ -412,7 +430,8 @@ export function createRender2d({
     baseCam = null;
     transformed = false;
     cv.style.transform = '';
-    if (needDraw) draw();
+    // Одна перерисовка на завершение жеста (render() схлопывает повторы в один кадр).
+    if (needDraw) render();
     // Жест завершён — можно обновить отложенные текстовые данные.
     gestureActive = false;
     flushInfo();
@@ -444,7 +463,9 @@ export function createRender2d({
     };
     const hasLine = visibleGroups.some(g => stOf(g).kind === 'line');
     // При мелком масштабе подписи накладываются — не тратим время на текст.
-    const showLabels = !labelsTooDense(L);
+    // В lite-режиме при отдалении (scale < 5 px/м) текст не рисуем вовсе:
+    // это самый дорогой этап (fillText/strokeText). Приблизились — подписи вернутся.
+    const showLabels = !labelsTooDense(L) && !(liteNow() && view.s < LITE_LABEL_MIN_SCALE);
 
     // Pass 0: линии — батчинг по (цвет, толщина): один путь и один stroke на группу стилей.
     const buckets = new Map();
@@ -452,13 +473,19 @@ export function createRender2d({
       const st = stOf(g);
       if (st.kind !== 'line') continue;
       if (!bboxIntersects(g.bbox, vb)) continue;      // стринг целиком вне экрана
+      // В lite-режиме микро-стринги (< 5 px по обеим осям) не рисуем вовсе.
+      if (liteNow() && g.bbox) {
+        const bw = (g.bbox.maxX - g.bbox.minX) * view.s;
+        const bh = (g.bbox.maxY - g.bbox.minY) * view.s;
+        if (bw < LITE_MIN_STR_PX && bh < LITE_MIN_STR_PX) continue;
+      }
       const width = st.width || 2;
       const key = st.color + '|' + width;
       let b = buckets.get(key);
       if (!b) { b = { color: st.color, width, groups: [] }; buckets.set(key, b); }
       b.groups.push(g);
     }
-    // Порог пропуска микро-отрезков: в lite-режиме грубее (3.5 px) — меньше вершин.
+    // Порог пропуска микро-отрезков: в lite-режиме грубее (6 px) — меньше вершин.
     const decim = liteNow() ? LITE_DECIM_PX : DECIM_PX;
     const tStr0 = stats ? performance.now() : 0;
     for (const b of buckets.values()) {
@@ -671,8 +698,23 @@ export function createRender2d({
     ctx.fillText(label, midX, midY + 1);
   }
 
-  function draw() {
+  /**
+   * Планирует полную перерисовку через requestAnimationFrame.
+   * Несколько синхронных вызовов render() за один тик (например, pick + commitTransform
+   * при отпускании пальца) схлопываются в один кадр — это убирает 3x-зависание.
+   */
+  function render() {
+    if (render2dPending) return;
+    render2dPending = true;
+    requestAnimationFrame(() => {
+      render2dPending = false;
+      renderNow();
+    });
+  }
+
+  function renderNow() {
     if (!enabled) return;
+    renderCount++;
     // Диагностика включается только в lite-режиме (режим контроллера).
     const lite = liteNow();
     const tStart = lite ? performance.now() : 0;
@@ -735,7 +777,7 @@ export function createRender2d({
     const p = pickPoint(cx, cy);
     if (!p) return;
     highlighted = (highlighted === p) ? null : p;
-    draw();
+    render();
 
     const base = `X ${p.x.toFixed(3)} · Y ${p.y.toFixed(3)} · Z ${p.z.toFixed(3)}`;
     if (p.drill) {
@@ -765,7 +807,7 @@ export function createRender2d({
     measureP1 = null;
     measureP2 = null;
     if (measureActive) info('Режим измерения: тапните точку');
-    draw();
+    render();
   }
 
   function handleMeasureTap(cx, cy) {
@@ -791,7 +833,7 @@ export function createRender2d({
       measureP2 = null;
       info('Тапните вторую точку');
     }
-    draw();
+    render();
     return true;
   }
 
@@ -800,13 +842,13 @@ export function createRender2d({
     getScale: () => view.s,
     // Во время движения — только CSS-transform, без тяжёлой перерисовки векторов.
     onPan: (dx, dy) => {
-      gestureActive = true;
+      beginGesture();
       captureBase();
       view.ox += dx; view.oy += dy;
       applyTransform();
     },
     onPinch: (s, cx, cy) => {
-      gestureActive = true;
+      beginGesture();
       captureBase();
       const before = toWorld(cx, cy);
       view.s = s;
@@ -816,7 +858,7 @@ export function createRender2d({
       applyTransform();
     },
     onWheelZoom: (cx, cy, factor) => {
-      gestureActive = true;
+      beginGesture();
       captureBase();
       const before = toWorld(cx, cy);
       view.s *= factor;
@@ -843,12 +885,13 @@ export function createRender2d({
   addEventListener('resize', resize);
 
   return {
-    draw, fit, resize, bounds, pickPoint, screenToPdf, resetHighlight,
+    // Публичный draw планирует перерисовку через rAF (схлопывание повторов).
+    draw: render, fit, resize, bounds, pickPoint, screenToPdf, resetHighlight,
     // Текущая камера 2D — нужна экспорту плана для режима «Текущий вид».
     getView: () => ({ cx: view.cx, cy: view.cy, s: view.s, ox: view.ox, oy: view.oy }),
     setMeasureMode,
     isMeasureActive: () => measureActive,
-    setTheme() { draw(); },
+    setTheme() { render(); },
     setEnabled(v) { enabled = v; cv.style.display = v ? 'block' : 'none'; if (v) resize(); },
   };
 }
