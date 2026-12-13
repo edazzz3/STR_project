@@ -25,14 +25,27 @@ let r3 = null;
 let measureMode = false;
 
 // ── Режим контроллера (Lite Mode) ──
-// Состояние хранится в localStorage, по умолчанию выключено.
+// Состояние хранится в localStorage. Если пользователь ещё не переключал режим
+// вручную на этом устройстве — по умолчанию включаем LITE на мобильных.
 const LITE_KEY = 'str::liteMode';
 const liteEl = $('liteMode');
 const isLiteMode = () => document.body.classList.contains('lite-mode');
 
+// Определяет мобильное устройство (смартфон/планшет, в т.ч. Android-контроллер HCE600).
+// Порядок проверок: UA-CH → строка User-Agent → грубый указатель без hover
+// (ловит планшеты и «версию для ПК» в мобильных браузерах, но не ноутбуки с тачскрином).
+function isMobileDevice() {
+  if (navigator.userAgentData && navigator.userAgentData.mobile) return true;
+  if (/Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent || '')) return true;
+  if (window.matchMedia('(pointer: coarse)').matches && window.matchMedia('(hover: none)').matches) return true;
+  return false;
+}
+
 // Восстанавливаем сохранённое состояние при старте — ДО создания рендеров,
 // чтобы 2D/3D сразу учли lite-режим (DPR, скрытие .dtm).
-const liteInitial = localStorage.getItem(LITE_KEY) === '1';
+// null — пользователь ещё не делал выбора: берём режим по типу устройства.
+const savedLite = localStorage.getItem(LITE_KEY);
+const liteInitial = savedLite === null ? isMobileDevice() : savedLite === '1';
 document.body.classList.toggle('lite-mode', liteInitial);
 if (liteEl) liteEl.checked = liteInitial;
 
