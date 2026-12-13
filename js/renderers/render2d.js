@@ -90,6 +90,7 @@ export function createRender2d({
   getLiteMode,
   onInfo,
   onTap,
+  onSectionLine,
 }) {
   const ctx = cv.getContext('2d');
   // WebGL-слой под 2D-канвасом: линии, стволы скважин и точки.
@@ -112,6 +113,11 @@ export function createRender2d({
   let measureActive = false;
   let measureP1 = null;
   let measureP2 = null;
+
+  // Режим выбора линии разреза A–B (произвольный разрез по двум точкам).
+  let sectionLineActive = false;
+  let secP1 = null;
+  let secP2 = null;
 
   const themeNow = () => (getTheme ? getTheme() : 'light');
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
@@ -626,6 +632,94 @@ export function createRender2d({
     ctx.fill();
   }
 
+  /**
+   * Обработка тапа в режиме выбора линии разреза A–B.
+   * Мягкая привязка к точке данных, иначе — свободные мировые координаты.
+   */
+  function handleSectionLineTap(cx, cy) {
+    const snap = pickPoint(cx, cy);
+    const pt = snap ? { x: snap.x, y: snap.y } : toWorld(cx, cy);
+
+    // Первый тап или начало новой пары после завершённой.
+    if (!secP1 || secP2) {
+      secP1 = pt;
+      secP2 = null;
+      info('Разрез: тапните точку B');
+      render();
+      return true;
+    }
+
+    if (Math.hypot(pt.x - secP1.x, pt.y - secP1.y) < 0.5) {
+      info('Точки слишком близко — укажите точку B дальше');
+      return true;
+    }
+
+    secP2 = pt;
+    render();
+    // Выключаем режим: после закрытия окна разреза карта снова реагирует на тапы,
+    // а линия A–B остаётся видна как ориентир.
+    sectionLineActive = false;
+    if (onSectionLine) onSectionLine(secP1, secP2);
+    return true;
+  }
+
+  /** Отрисовка выбранной линии разреза A–B поверх карты. */
+  function drawSectionLine() {
+    if (!secP1) return;
+    const color = themeNow() === 'dark' ? '#38bdf8' : '#2563eb';
+
+    const [sx1, sy1] = toScreen(secP1);
+
+    if (secP2) {
+      const [sx2, sy2] = toScreen(secP2);
+      const dx = sx2 - sx1, dy = sy2 - sy1;
+      const lenPx = Math.hypot(dx, dy);
+
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx1, sy1);
+      ctx.lineTo(sx2, sy2);
+      ctx.stroke();
+      ctx.restore();
+
+      if (lenPx >= 1) {
+        ctx.fillStyle = color;
+        drawArrowAt(sx2, sy2, Math.atan2(dy, dx));
+      }
+
+      // Точка B.
+      ctx.beginPath();
+      ctx.arc(sx2, sy2, 5, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = `bold 13px ${FONT}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('B', sx2 + 8, sy2 - 6);
+    }
+
+    // Точка A.
+    ctx.beginPath();
+    ctx.arc(sx1, sy1, 5, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.font = `bold 13px ${FONT}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('A', sx1 + 8, sy1 - 6);
+  }
+
   function drawMeasure() {
     if (!measureActive) return;
     if (!measureP1) return;
@@ -774,6 +868,7 @@ export function createRender2d({
     }
 
     drawMeasure();
+    drawSectionLine();
   }
 
   /**
@@ -919,6 +1014,7 @@ export function createRender2d({
       wheelTimer = setTimeout(commitTransform, 140);
     },
     onTap: (cx, cy) => {
+      if (sectionLineActive) return handleSectionLineTap(cx, cy);
       if (measureActive) return handleMeasureTap(cx, cy);
       if (onTap && onTap(cx, cy)) return;
       pick(cx, cy);
@@ -939,6 +1035,16 @@ export function createRender2d({
     getView: () => ({ cx: view.cx, cy: view.cy, s: view.s, ox: view.ox, oy: view.oy }),
     setMeasureMode,
     isMeasureActive: () => measureActive,
+    setSectionLineMode(v) {
+      sectionLineActive = !!v;
+      if (sectionLineActive) info('Разрез: тапните точку A');
+      render();
+    },
+    clearSectionLine() {
+      secP1 = null;
+      secP2 = null;
+      render();
+    },
     setTheme() { render(); },
     setEnabled(v) {
       enabled = v;

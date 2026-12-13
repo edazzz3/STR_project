@@ -10,11 +10,11 @@
 <link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="css/style.css">
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="vendor/pdf/pdf.min.js"></script>
 <script type="importmap">
 { "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    "three": "./vendor/three/three.module.js",
+    "three/addons/": "./vendor/three/addons/"
 } }
 </script>
 </head>
@@ -102,6 +102,14 @@
         <path d="M10 9v3"/>
         <path d="M14 9v3"/>
         <path d="M18 9v3"/>
+      </svg>
+    </button>
+
+    <button id="sectionLineBtn" class="icon-btn" title="Разрез по двум точкам (2D)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 18 L9 8 L15 14 L21 5"/>
+        <circle cx="3" cy="18" r="1.8" fill="currentColor" stroke="none"/>
+        <circle cx="21" cy="5" r="1.8" fill="currentColor" stroke="none"/>
       </svg>
     </button>
 

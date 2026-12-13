@@ -31,34 +31,61 @@ function baseName(name) {
 
 /**
  * Материализует вершины .dtm из парного .str по 1-based таблице records.
- * После этого слой .dtm автономен: копирует {x,y,z} и переводит индексы
- * треугольников в локальные 0-based.
+ * После этого слой .dtm автономен: копирует координаты в плоский Float64Array
+ * и переводит индексы треугольников в локальные 0-based (Uint32Array).
+ * Без Map и без объектов {x,y,z} — только типизированные массивы.
  */
 function materializeDtm(dtmLayer, strLayer) {
   const records = strLayer.records || [];
-  const pts = [];
-  const map = new Map(); // индекс в strLayer.pts → локальный индекс в dtmLayer.pts
-  const triangles = [];
-  for (const tri of dtmLayer.triangles) {
-    const local = [];
-    let ok = true;
-    for (const v of tri.v) {
-      const pi = records[v - 1];
-      if (pi == null || !strLayer.pts[pi]) { ok = false; break; }
-      let li = map.get(pi);
-      if (li == null) {
-        const p = strLayer.pts[pi];
-        li = pts.length;
-        pts.push({ x: p.x, y: p.y, z: p.z });
-        map.set(pi, li);
-      }
-      local.push(li);
-    }
-    if (!ok) continue;
-    triangles.push({ id: tri.id, v: local, n: tri.n });
+  const raw = dtmLayer.rawIndices;
+  if (!raw || !raw.length) {
+    dtmLayer.verts = new Float64Array(0);
+    dtmLayer.indices = new Uint32Array(0);
+    dtmLayer.triCount = 0;
+    dtmLayer.rawIndices = null;
+    dtmLayer.resolved = true;
+    dtmLayer.strLayerId = strLayer.id;
+    return;
   }
-  dtmLayer.pts = pts;
-  dtmLayer.triangles = triangles;
+
+  // ptToLocal[индекс точки в .str] → локальный индекс вершины в .dtm (-1 = ещё нет).
+  const ptToLocal = new Int32Array(strLayer.pts.length).fill(-1);
+  const vertsBuf = new Float64Array(Math.min(strLayer.pts.length, raw.length) * 3);
+  const idxBuf = new Uint32Array(raw.length);
+  let vertCount = 0;
+  let idxWrite = 0;
+
+  // Возвращает локальный индекс вершины, при первом обращении копирует координаты.
+  const localOf = (pi) => {
+    let li = ptToLocal[pi];
+    if (li < 0) {
+      const p = strLayer.pts[pi];
+      li = vertCount++;
+      ptToLocal[pi] = li;
+      const o = li * 3;
+      vertsBuf[o] = p.x;
+      vertsBuf[o + 1] = p.y;
+      vertsBuf[o + 2] = p.z;
+    }
+    return li;
+  };
+
+  for (let t = 0; t < raw.length; t += 3) {
+    const p1 = records[raw[t] - 1];
+    const p2 = records[raw[t + 1] - 1];
+    const p3 = records[raw[t + 2] - 1];
+    if (p1 == null || p2 == null || p3 == null) continue;
+    if (!strLayer.pts[p1] || !strLayer.pts[p2] || !strLayer.pts[p3]) continue;
+    idxBuf[idxWrite++] = localOf(p1);
+    idxBuf[idxWrite++] = localOf(p2);
+    idxBuf[idxWrite++] = localOf(p3);
+  }
+
+  // Обрезаем буферы по фактической длине и освобождаем промежуточный rawIndices.
+  dtmLayer.verts = vertsBuf.slice(0, vertCount * 3);
+  dtmLayer.indices = idxBuf.slice(0, idxWrite);
+  dtmLayer.triCount = idxWrite / 3;
+  dtmLayer.rawIndices = null;
   dtmLayer.resolved = true;
   dtmLayer.strLayerId = strLayer.id;
 }
@@ -70,6 +97,85 @@ export async function readText(file) {
   catch { return new TextDecoder('windows-1251').decode(buf); }
 }
 
+// ── Фоновый парсинг .str/.dtm в Web Worker с фолбэком на основной поток ──────
+// Воркер создаётся лениво при первом импорте .str/.dtm. Если module worker
+// не поддерживается (старый WebView) — разбор мягко выполняется на основном потоке.
+let worker = null;
+let workerDisabled = false;
+let workerSeq = 0;
+const pending = new Map(); // id -> { resolve, reject }
+
+/** Специальная ошибка «воркер недоступен» — повод для фолбэка на основной поток. */
+class WorkerFallbackError extends Error {}
+
+function rejectAllPending(err) {
+  for (const { reject } of pending.values()) reject(err);
+  pending.clear();
+}
+
+/** Отключает воркер и отклоняет все ожидающие промисы ошибкой фолбэка. */
+function disableWorker(err) {
+  workerDisabled = true;
+  if (worker) {
+    try { worker.terminate(); } catch { /* ignore */ }
+    worker = null;
+  }
+  rejectAllPending(err || new WorkerFallbackError('worker disabled'));
+}
+
+/** Лениво создаёт воркер; возвращает null, если он недоступен. */
+function ensureWorker() {
+  if (workerDisabled) return null;
+  if (worker) return worker;
+  try {
+    worker = new Worker(new URL('../parsers/parseWorker.js', import.meta.url), { type: 'module' });
+  } catch {
+    disableWorker(new WorkerFallbackError('worker init failed'));
+    return null;
+  }
+  worker.onmessage = ({ data }) => {
+    const p = pending.get(data.id);
+    if (!p) return;
+    pending.delete(data.id);
+    if (data.ok) p.resolve(data.result);
+    else p.reject(new Error(data.error || 'Ошибка парсинга'));
+  };
+  // Ошибка загрузки/инициализации модуля воркера — переключаемся на основной поток.
+  worker.onerror = () => disableWorker(new WorkerFallbackError('worker error'));
+  return worker;
+}
+
+/**
+ * Парсит .str/.dtm в воркере. При недоступности воркера (или ошибке его
+ * инициализации/загрузки) мягко разбирает файл на основном потоке.
+ * Ошибки самого парсера пробрасываются наверх без фолбэка.
+ */
+async function parseFileOffThread(kind, file, { swap = false, liteMode = false } = {}) {
+  const w = ensureWorker();
+  if (w) {
+    try {
+      const buffer = await file.arrayBuffer();
+      const id = ++workerSeq;
+      const result = await new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        try {
+          w.postMessage({ id, kind, buffer, swap, liteMode }, [buffer]);
+        } catch {
+          pending.delete(id);
+          reject(new WorkerFallbackError('postMessage failed'));
+        }
+      });
+      return result;
+    } catch (err) {
+      // Ошибка самого парсера — пробрасываем наверх.
+      if (!(err instanceof WorkerFallbackError)) throw err;
+      // Иначе — фолбэк на основной поток ниже.
+    }
+  }
+  const text = await readText(file);
+  return kind === 'str' ? parseStr(text, !!swap) : parseDtm(text, !!swap);
+}
+
 /** Сводка по текущим слоям для статус-строки. */
 export function summary(state) {
   if (!state.layers.length) return 'Нет слоёв. Нажмите «Импорт» для загрузки.';
@@ -77,7 +183,7 @@ export function summary(state) {
     if (L.kind === 'pdf') return `PDF: ${L.name}${L.pageNum ? ` (лист ${L.pageNum})` : ''}`;
     if (L.kind === 'dtm') {
       return L.resolved
-        ? `DTM: ${L.name} (${L.triangles.length} треуг.)`
+        ? `DTM: ${L.name} (${L.triCount || 0} треуг.)`
         : `DTM: ${L.name} (ожидает ${L.waitingFor})`;
     }
     return `${L.name}: точек ${L.pts.length}, линий ${L.groups.length}`;
@@ -153,8 +259,11 @@ export function createImportHandler({
             if (doc.destroy) doc.destroy();
           }
         } else if (ext === 'str') {
-          const text = await readText(f);
-          const parsed = parseStr(text, false);
+          setInfo('Загрузка ' + f.name + '…');
+          const parsed = await parseFileOffThread('str', f, {
+            swap: false,
+            liteMode: document.body.classList.contains('lite-mode'),
+          });
           const layer = {
             id: newLayerId(), kind: 'str', name: f.name,
             visible: true, locked: false,
@@ -172,13 +281,16 @@ export function createImportHandler({
             }
           }
         } else if (ext === 'dtm') {
-          const text = await readText(f);
-          const parsed = parseDtm(text, false);
+          setInfo('Загрузка ' + f.name + '…');
+          const parsed = await parseFileOffThread('dtm', f, { swap: false });
           const layer = {
             id: newLayerId(), kind: 'dtm', name: f.name,
             visible: true, locked: false,
             resolved: false, waitingFor: baseName(parsed.strName),
-            pts: [], triangles: parsed.triangles, boundary: parsed.boundary,
+            // Плоские типизированные массивы: verts — [x0,y0,z0,...], indices — 0-based тройки.
+            verts: null, indices: null,
+            rawIndices: parsed.rawIndices, triCount: parsed.triCount,
+            boundary: parsed.boundary,
             // Индивидуальные цвет и прозрачность поверхности этого .dtm.
             color: nextDtmColor(),
             opacity: DEFAULT_DTM_OPACITY,

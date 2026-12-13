@@ -55,73 +55,165 @@ function planeDir(az) {
   return { dx: Math.sin(a), dy: Math.cos(a) };
 }
 
-/** Координата s точки вдоль плоскости. */
-function toS(p, ox, oy, dx, dy) {
-  return (p.x - ox) * dx + (p.y - oy) * dy;
-}
+// ── Пространственный индекс .dtm для быстрых разрезов ────────────────────────
+// Сетка N×N в плоской CSR-структуре (offsets + tris) — без массивов-в-массивах,
+// минимальный расход ОЗУ. Строится лениво и кэшируется в layer._sectionGrid.
+const GRID_N = 64;
+const GRID_MIN_TRIS = 2000;
 
-/** Знаковое расстояние точки до вертикальной плоскости (горизонтальная нормаль). */
-function planeDist(p, ox, oy, dx, dy) {
-  return (p.x - ox) * (-dy) + (p.y - oy) * dx;
+/**
+ * Лениво строит 2D-сетку по треугольникам .dtm.
+ * Для мелких поверхностей (< GRID_MIN_TRIS) возвращает null — прямой проход дешевле.
+ */
+function ensureDtmGrid(layer) {
+  if (layer._sectionGrid !== undefined) return layer._sectionGrid;
+  if (!layer.verts || !layer.indices || !layer.triCount || layer.triCount < GRID_MIN_TRIS) {
+    layer._sectionGrid = null;
+    return null;
+  }
+
+  const N = GRID_N;
+  const verts = layer.verts;
+  const idx = layer.indices;
+  const triCount = layer.triCount;
+
+  // Габарит поверхности по X/Y.
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < verts.length; i += 3) {
+    const x = verts[i], y = verts[i + 1];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  const spanX = (maxX - minX) || 1;
+  const spanY = (maxY - minY) || 1;
+  const invW = N / spanX;
+  const invH = N / spanY;
+
+  // Диапазон ячеек треугольника по его AABB (результат в out[0..3]).
+  const range = [0, 0, 0, 0];
+  const cellRange = (t) => {
+    const a = idx[t * 3] * 3, b = idx[t * 3 + 1] * 3, c = idx[t * 3 + 2] * 3;
+    const x0 = verts[a], x1 = verts[b], x2 = verts[c];
+    const y0 = verts[a + 1], y1 = verts[b + 1], y2 = verts[c + 1];
+    let tminX = x0 < x1 ? x0 : x1; if (x2 < tminX) tminX = x2;
+    let tmaxX = x0 > x1 ? x0 : x1; if (x2 > tmaxX) tmaxX = x2;
+    let tminY = y0 < y1 ? y0 : y1; if (y2 < tminY) tminY = y2;
+    let tmaxY = y0 > y1 ? y0 : y1; if (y2 > tmaxY) tmaxY = y2;
+    let tx0 = Math.floor((tminX - minX) * invW);
+    let tx1 = Math.floor((tmaxX - minX) * invW);
+    let ty0 = Math.floor((tminY - minY) * invH);
+    let ty1 = Math.floor((tmaxY - minY) * invH);
+    if (tx0 < 0) tx0 = 0; if (tx1 > N - 1) tx1 = N - 1;
+    if (ty0 < 0) ty0 = 0; if (ty1 > N - 1) ty1 = N - 1;
+    range[0] = tx0; range[1] = tx1; range[2] = ty0; range[3] = ty1;
+  };
+
+  // Проход 1: количество треугольников в каждой ячейке.
+  const counts = new Uint32Array(N * N);
+  for (let t = 0; t < triCount; t++) {
+    cellRange(t);
+    for (let cy = range[2]; cy <= range[3]; cy++) {
+      const row = cy * N;
+      for (let cx = range[0]; cx <= range[1]; cx++) counts[row + cx]++;
+    }
+  }
+
+  // Префиксные суммы → смещения ячеек в плоском массиве tris.
+  const offsets = new Uint32Array(N * N + 1);
+  for (let i = 0; i < N * N; i++) offsets[i + 1] = offsets[i] + counts[i];
+
+  // Проход 2: заполнение CSR.
+  const cursor = offsets.slice(0, N * N);
+  const tris = new Uint32Array(offsets[N * N]);
+  for (let t = 0; t < triCount; t++) {
+    cellRange(t);
+    for (let cy = range[2]; cy <= range[3]; cy++) {
+      const row = cy * N;
+      for (let cx = range[0]; cx <= range[1]; cx++) {
+        const cell = row + cx;
+        tris[cursor[cell]++] = t;
+      }
+    }
+  }
+
+  layer._sectionGrid = {
+    N, minX, minY, maxX, maxY,
+    cellW: spanX / N, cellH: spanY / N, invW, invH,
+    offsets, tris,
+  };
+  return layer._sectionGrid;
 }
 
 /**
- * Пересечение треугольника с вертикальной плоскостью.
- * Возвращает отрезок {s1,z1,s2,z2} или null.
+ * Пересечение треугольника t с вертикальной плоскостью без аллокаций.
+ * Пишет отрезок {s1,z1,s2,z2} в out, если после обрезки по [sMin, sMax] он непуст.
+ * nx, ny — горизонтальная нормаль плоскости; dx, dy — направление вдоль неё.
  */
-function triangleSection(tri, pts, ox, oy, dx, dy) {
-  const V = tri.v.map(i => pts[i]);
-  if (V.length < 3 || V.some(v => !v)) return null;
+function intersectTriangleToOut(layer, t, ox, oy, dx, dy, nx, ny, sMin, sMax, out) {
+  const verts = layer.verts;
+  const idx = layer.indices;
+  const a = idx[t * 3] * 3, b = idx[t * 3 + 1] * 3, c = idx[t * 3 + 2] * 3;
+  const x0 = verts[a], y0 = verts[a + 1], z0 = verts[a + 2];
+  const x1 = verts[b], y1 = verts[b + 1], z1 = verts[b + 2];
+  const x2 = verts[c], y2 = verts[c + 1], z2 = verts[c + 2];
 
-  const d = V.map(p => planeDist(p, ox, oy, dx, dy));
-  const hits = [];
-  const push = p => {
-    if (!hits.some(h =>
-      Math.abs(h.x - p.x) < 1e-6 &&
-      Math.abs(h.y - p.y) < 1e-6 &&
-      Math.abs(h.z - p.z) < 1e-6)) {
-      hits.push(p);
+  const d0 = (x0 - ox) * nx + (y0 - oy) * ny;
+  const d1 = (x1 - ox) * nx + (y1 - oy) * ny;
+  const d2 = (x2 - ox) * nx + (y2 - oy) * ny;
+
+  // Треугольник целиком по одну сторону плоскости — пересечения нет.
+  if ((d0 > 1e-9 && d1 > 1e-9 && d2 > 1e-9) ||
+      (d0 < -1e-9 && d1 < -1e-9 && d2 < -1e-9)) return;
+
+  // Крайние точки пересечения (по координате s вдоль плоскости).
+  let minS = 0, zAtMinS = 0, maxS = 0, zAtMaxS = 0;
+  let count = 0;
+
+  const addPoint = (hx, hy, hz) => {
+    const s = (hx - ox) * dx + (hy - oy) * dy;
+    if (count === 0) {
+      minS = maxS = s; zAtMinS = zAtMaxS = hz; count = 1; return;
     }
+    // Дубликаты точек (совпадающие s и z) отбрасываем, как и раньше.
+    if (Math.abs(s - minS) < 1e-6 && Math.abs(hz - zAtMinS) < 1e-6) return;
+    if (Math.abs(s - maxS) < 1e-6 && Math.abs(hz - zAtMaxS) < 1e-6) return;
+    if (s < minS) { minS = s; zAtMinS = hz; }
+    if (s > maxS) { maxS = s; zAtMaxS = hz; }
+    count++;
   };
 
-  for (let i = 0; i < 3; i++) {
-    const j = (i + 1) % 3;
-    const di = d[i], dj = d[j];
-    // Вершина лежит на плоскости.
-    if (Math.abs(di) < 1e-9) push(V[i]);
-    // Ребро пересекает плоскость.
-    if ((di > 0 && dj < 0) || (di < 0 && dj > 0)) {
-      const t = di / (di - dj);
-      push({
-        x: V[i].x + (V[j].x - V[i].x) * t,
-        y: V[i].y + (V[j].y - V[i].y) * t,
-        z: V[i].z + (V[j].z - V[i].z) * t,
-      });
+  // Вершины, лежащие на плоскости.
+  if (Math.abs(d0) < 1e-9) addPoint(x0, y0, z0);
+  if (Math.abs(d1) < 1e-9) addPoint(x1, y1, z1);
+  if (Math.abs(d2) < 1e-9) addPoint(x2, y2, z2);
+
+  // Рёбра, пересекающие плоскость.
+  const edge = (xa, ya, za, xb, yb, zb, da, db) => {
+    if ((da > 0 && db < 0) || (da < 0 && db > 0)) {
+      const tt = da / (da - db);
+      addPoint(xa + (xb - xa) * tt, ya + (yb - ya) * tt, za + (zb - za) * tt);
     }
-  }
+  };
+  edge(x0, y0, z0, x1, y1, z1, d0, d1);
+  edge(x1, y1, z1, x2, y2, z2, d1, d2);
+  edge(x2, y2, z2, x0, y0, z0, d2, d0);
 
-  if (hits.length < 2) return null;
-  const seg = hits.map(p => ({ s: toS(p, ox, oy, dx, dy), z: p.z }));
-  seg.sort((a, b) => a.s - b.s);
-  return { s1: seg[0].s, z1: seg[0].z, s2: seg[seg.length - 1].s, z2: seg[seg.length - 1].z };
-}
+  if (count < 2) return;
 
-/** Обрезка отрезка по диапазону s. */
-function clipSeg(seg, sMin, sMax) {
-  let { s1, z1, s2, z2 } = seg;
-  if (s1 > s2) { [s1, s2] = [s2, s1]; [z1, z2] = [z2, z1]; }
-  if (s2 < sMin || s1 > sMax) return null;
+  // Обрезка по [sMin, sMax] на скалярах (аналог clipSeg).
+  let s1 = minS, zz1 = zAtMinS, s2 = maxS, zz2 = zAtMaxS;
+  if (s2 < sMin || s1 > sMax) return;
   if (s1 < sMin) {
-    const t = (sMin - s1) / (s2 - s1);
-    z1 = z1 + (z2 - z1) * t;
+    const tt = (sMin - s1) / (s2 - s1);
+    zz1 = zz1 + (zz2 - zz1) * tt;
     s1 = sMin;
   }
   if (s2 > sMax) {
-    const t = (sMax - s1) / (s2 - s1);
-    z2 = z1 + (z2 - z1) * t;
+    const tt = (sMax - s1) / (s2 - s1);
+    zz2 = zz1 + (zz2 - zz1) * tt;
     s2 = sMax;
   }
-  return { s1, z1, s2, z2 };
+  out.push({ s1, z1: zz1, s2, z2: zz2 });
 }
 
 /** Пересечение прямой (s1,z1)-(s2,z2) с горизонталью z = zFloor. */
@@ -147,13 +239,64 @@ function wellFloorVertex(well, z0, zFloor) {
 
 /** Все отрезки сечения слоя .dtm в пределах [sMin, sMax]. */
 function collectSegments(layer, ox, oy, dx, dy, sMin, sMax) {
-  if (!layer || !layer.pts || !layer.triangles) return [];
+  if (!layer || !layer.verts || !layer.indices || !layer.triCount) return [];
   const out = [];
-  for (const tri of layer.triangles) {
-    const seg = triangleSection(tri, layer.pts, ox, oy, dx, dy);
-    if (!seg) continue;
-    const c = clipSeg(seg, sMin, sMax);
-    if (c) out.push(c);
+  const nx = -dy, ny = dx;
+
+  const grid = ensureDtmGrid(layer);
+
+  // Мелкий .dtm — прямой проход по всем треугольникам.
+  if (!grid) {
+    for (let t = 0; t < layer.triCount; t++) {
+      intersectTriangleToOut(layer, t, ox, oy, dx, dy, nx, ny, sMin, sMax, out);
+    }
+    return out;
+  }
+
+  // AABB отрезка разреза в мировых координатах.
+  const ax = ox + dx * sMin, ay = oy + dy * sMin;
+  const bx = ox + dx * sMax, by = oy + dy * sMax;
+  const qMinX = ax < bx ? ax : bx, qMaxX = ax > bx ? ax : bx;
+  const qMinY = ay < by ? ay : by, qMaxY = ay > by ? ay : by;
+
+  // Отрезок вне габарита поверхности — пересечений нет.
+  if (qMaxX < grid.minX || qMinX > grid.maxX || qMaxY < grid.minY || qMinY > grid.maxY) return [];
+
+  const N = grid.N;
+  let cx0 = Math.floor((qMinX - grid.minX) * grid.invW);
+  let cx1 = Math.floor((qMaxX - grid.minX) * grid.invW);
+  let cy0 = Math.floor((qMinY - grid.minY) * grid.invH);
+  let cy1 = Math.floor((qMaxY - grid.minY) * grid.invH);
+  if (cx0 < 0) cx0 = 0; if (cx1 > N - 1) cx1 = N - 1;
+  if (cy0 < 0) cy0 = 0; if (cy1 > N - 1) cy1 = N - 1;
+
+  // Вдоль отрезка разреза попадает лишь несколько сотен треугольников.
+  const visited = new Set();
+  for (let cy = cy0; cy <= cy1; cy++) {
+    const y0 = grid.minY + cy * grid.cellH;
+    const y1 = y0 + grid.cellH;
+    for (let cx = cx0; cx <= cx1; cx++) {
+      const x0 = grid.minX + cx * grid.cellW;
+      const x1 = x0 + grid.cellW;
+
+      // Знаковые расстояния 4 углов ячейки до плоскости разреза.
+      const d00 = (x0 - ox) * nx + (y0 - oy) * ny;
+      const d10 = (x1 - ox) * nx + (y0 - oy) * ny;
+      const d01 = (x0 - ox) * nx + (y1 - oy) * ny;
+      const d11 = (x1 - ox) * nx + (y1 - oy) * ny;
+      // Ячейка целиком по одну сторону плоскости — пропускаем.
+      if ((d00 > 1e-6 && d10 > 1e-6 && d01 > 1e-6 && d11 > 1e-6) ||
+          (d00 < -1e-6 && d10 < -1e-6 && d01 < -1e-6 && d11 < -1e-6)) continue;
+
+      const cell = cy * N + cx;
+      const kEnd = grid.offsets[cell + 1];
+      for (let k = grid.offsets[cell]; k < kEnd; k++) {
+        const t = grid.tris[k];
+        if (visited.has(t)) continue;
+        visited.add(t);
+        intersectTriangleToOut(layer, t, ox, oy, dx, dy, nx, ny, sMin, sMax, out);
+      }
+    }
   }
   return out;
 }
@@ -301,7 +444,7 @@ export function createSectionModal({ state, renderPlanSheet }) {
   }
 
   function currentWell() {
-    if (!ctx || !ctx.wells.length) return null;
+    if (!ctx || !ctx.wells || !ctx.wells.length) return null;
     return ctx.wells[Math.max(0, selWell.selectedIndex)] || null;
   }
 
@@ -454,6 +597,29 @@ export function createSectionModal({ state, renderPlanSheet }) {
   }
 
   function buildScene() {
+    // Режим произвольного разреза по линии A–B (2D-карта).
+    if (ctx && ctx.mode === 'line') {
+      const dxRaw = ctx.p2.x - ctx.p1.x, dyRaw = ctx.p2.y - ctx.p1.y;
+      const len = Math.hypot(dxRaw, dyRaw);
+      if (len < 1e-6) { scene = null; return; }
+      const dx = dxRaw / len, dy = dyRaw / len;
+      const az = ((Math.atan2(dx, dy) / DEG) + 360) % 360;
+
+      const factLayer = findSurfaceLayer(selFact.value);
+      const projLayer = findSurfaceLayer(selProj.value);
+      const factSegs = collectSegments(factLayer, ctx.p1.x, ctx.p1.y, dx, dy, 0, len);
+      const projSegs = collectSegments(projLayer, ctx.p1.x, ctx.p1.y, dx, dy, 0, len);
+
+      scene = {
+        mode: 'line', well: { key: 'free_section' }, p1: ctx.p1, p2: ctx.p2,
+        len, az, sMin: 0, sMax: len, factSegs, projSegs,
+        projWell: null, factWell: null, projDims: null, zFloor: null,
+        slopeVertex: null, projWellVertex: null, factWellVertex: null,
+        hasFact: !!factLayer, hasProj: !!projLayer,
+      };
+      return;
+    }
+
     const w = currentWell();
     if (!w || !w.point) { scene = null; return; }
 
@@ -576,6 +742,8 @@ export function createSectionModal({ state, renderPlanSheet }) {
     const zMax = camera.z + (H / 2) / camera.scale;
     // Базовая отметка: целый горизонт (840 → ..., 824, 832, 840, 848, ...).
     const zBase = scene && scene.zFloor != null ? Math.round(scene.zFloor) : 0;
+    // На глубоком разрезе через весь карьер шаг 8 м слишком плотный — берём 20 м.
+    const step = (zMax - zMin) > 100 ? 20 : GRID_STEP;
 
     g.strokeStyle = C.grid;
     g.lineWidth = 1;
@@ -585,10 +753,10 @@ export function createSectionModal({ state, renderPlanSheet }) {
     // Подпись рисуется НАД линией сетки, чтобы линия не перечёркивала текст.
     g.textBaseline = 'bottom';
 
-    const kMin = Math.ceil((zMin - zBase) / GRID_STEP);
-    const kMax = Math.floor((zMax - zBase) / GRID_STEP);
+    const kMin = Math.ceil((zMin - zBase) / step);
+    const kMax = Math.floor((zMax - zBase) / step);
     for (let k = kMin; k <= kMax; k++) {
-      const z = zBase + k * GRID_STEP;
+      const z = zBase + k * step;
       const y = Y(z);
       g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke();
       g.fillText(`гор. ${z.toFixed(0)}`, 7, y - 4);
@@ -1289,7 +1457,8 @@ export function createSectionModal({ state, renderPlanSheet }) {
   function snapPoints() {
     const out = [];
     if (!scene) return out;
-    out.push({ s: 0, z: scene.z0 });                                   // устье
+    // В режиме линии устья нет — привязка идёт к узлам и отрезкам .dtm.
+    if (scene.mode !== 'line') out.push({ s: 0, z: scene.z0 });        // устье
     if (scene.projWell) out.push({ s: scene.projWell.s, z: scene.projWell.z });
     if (scene.factWell) out.push({ s: scene.factWell.s, z: scene.factWell.z });
     for (const seg of scene.projSegs) {
@@ -1457,6 +1626,42 @@ export function createSectionModal({ state, renderPlanSheet }) {
       g.beginPath(); g.moveTo(X(s.s1), Y(s.z1)); g.lineTo(X(s.s2), Y(s.z2)); g.stroke();
     }
 
+    // Режим линии A–B: без устья, стволов и авторазмеров скважины.
+    // Рисуем только границы разреза и ручные размеры (как в режиме скважины).
+    if (scene.mode === 'line') {
+      g.save();
+      g.strokeStyle = C.dim;
+      g.lineWidth = 1;
+      g.setLineDash([4, 4]);
+      g.beginPath();
+      g.moveTo(X(0), 0); g.lineTo(X(0), H);
+      g.moveTo(X(scene.len), 0); g.lineTo(X(scene.len), H);
+      g.stroke();
+      g.setLineDash([]);
+      g.fillStyle = C.text;
+      g.font = '12px system-ui, sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'top';
+      g.fillText('A', X(0), 6);
+      g.fillText(`B (${scene.len.toFixed(1)} м)`, X(scene.len), 6);
+      g.restore();
+
+      const dsL = dimStateFor(scene.well);
+      for (const d of dsL.manual) {
+        const hm = drawManualDim(g, X, Y, d, C);
+        if (hm && !exportMode) hits.push(hm);
+      }
+      if (!exportMode && dimTool) drawDimPreview(g, X, Y, C);
+      if (!exportMode && selected) {
+        const h = hits.find(x => x.kind === selected.kind && x.id === selected.id);
+        if (h) drawHighlight(g, h, C);
+      }
+      if (!exportMode) drawBlockLabel(g, C);
+
+      g.restore();
+      return;
+    }
+
     // Стволы скважин.
     const collarX = X(0), collarY = Y(scene.z0);
     if (scene.projWell) {
@@ -1565,6 +1770,25 @@ export function createSectionModal({ state, renderPlanSheet }) {
   function computeBounds() {
     if (!scene) return null;
 
+    // Режим линии A–B: границы по всем отрезкам поверхностей.
+    if (scene.mode === 'line') {
+      let minS = Infinity, maxS = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      const addSeg = s => {
+        if (s.s1 < minS) minS = s.s1; if (s.s1 > maxS) maxS = s.s1;
+        if (s.s2 < minS) minS = s.s2; if (s.s2 > maxS) maxS = s.s2;
+        if (s.z1 < minZ) minZ = s.z1; if (s.z1 > maxZ) maxZ = s.z1;
+        if (s.z2 < minZ) minZ = s.z2; if (s.z2 > maxZ) maxZ = s.z2;
+      };
+      for (const s of scene.factSegs) addSeg(s);
+      for (const s of scene.projSegs) addSeg(s);
+      if (!Number.isFinite(minS)) {
+        return { sMin: 0, sMax: scene.len, zMin: 0, zMax: 20 };
+      }
+      const padS = Math.max((maxS - minS) * 0.08, 1);
+      const padZ = Math.max((maxZ - minZ) * 0.12, 1);
+      return { sMin: minS - padS, sMax: maxS + padS, zMin: minZ - padZ, zMax: maxZ + padZ };
+    }
+
     // Горизонталь: центрируем вокруг устья (s = 0), запас ±12 м,
     // при необходимости расширяем под забои скважин.
     const sPad = 12;
@@ -1660,7 +1884,7 @@ export function createSectionModal({ state, renderPlanSheet }) {
   // ── Заполнение селектов ──
   function populateWells() {
     selWell.innerHTML = '';
-    if (!ctx || !ctx.wells.length) {
+    if (!ctx || !ctx.wells || !ctx.wells.length) {
       const o = document.createElement('option');
       o.value = '';
       o.textContent = '— нет скважин —';
@@ -2094,26 +2318,32 @@ export function createSectionModal({ state, renderPlanSheet }) {
     const areaH = L.drawRect.h;
 
     if (scene) {
-      // Авто-фокус по рабочей зоне скважины: bbox собираем только по ключевым
-      // точкам (устье, забои, пересечения с горизонтом, ручные размеры), чтобы
-      // на листе не оставалось пустоты от общей ширины ±half.
+      // Авто-фокус по рабочей зоне: bbox собираем только по ключевым точкам,
+      // чтобы на листе не оставалось пустоты от общей ширины ±half.
       const ds = dimStateFor(scene.well);
-      const keyPts = [{ s: 0, z: scene.z0 }];
+      const isLine = scene.mode === 'line';
+      const keyPts = isLine ? [] : [{ s: 0, z: scene.z0 }];
 
-      // Забой проектной скважины.
-      if (scene.projWell) keyPts.push({ s: scene.projWell.s, z: scene.projWell.z });
+      if (isLine) {
+        // Все узлы фактической и проектной поверхностей вдоль линии A–B.
+        for (const s of scene.factSegs) keyPts.push({ s: s.s1, z: s.z1 }, { s: s.s2, z: s.z2 });
+        for (const s of scene.projSegs) keyPts.push({ s: s.s1, z: s.z1 }, { s: s.s2, z: s.z2 });
+      } else {
+        // Забой проектной скважины.
+        if (scene.projWell) keyPts.push({ s: scene.projWell.s, z: scene.projWell.z });
 
-      // Забой фактической скважины и её пересечение с горизонтом zFloor.
-      if (scene.factWell) {
-        keyPts.push({ s: scene.factWell.s, z: scene.factWell.z });
-        if (scene.factWellVertex) {
-          keyPts.push({ s: scene.factWellVertex.s, z: scene.factWellVertex.z });
+        // Забой фактической скважины и её пересечение с горизонтом zFloor.
+        if (scene.factWell) {
+          keyPts.push({ s: scene.factWell.s, z: scene.factWell.z });
+          if (scene.factWellVertex) {
+            keyPts.push({ s: scene.factWellVertex.s, z: scene.factWellVertex.z });
+          }
         }
-      }
 
-      // Точка пересечения линии откоса с горизонтом — только если она рядом с устьем.
-      if (scene.slopeVertex && Math.abs(scene.slopeVertex.s) <= 12) {
-        keyPts.push({ s: scene.slopeVertex.s, z: scene.slopeVertex.z });
+        // Точка пересечения линии откоса с горизонтом — только если она рядом с устьем.
+        if (scene.slopeVertex && Math.abs(scene.slopeVertex.s) <= 12) {
+          keyPts.push({ s: scene.slopeVertex.s, z: scene.slopeVertex.z });
+        }
       }
 
       // Точки всех ручных размеров текущей скважины.
@@ -2137,12 +2367,15 @@ export function createSectionModal({ state, renderPlanSheet }) {
       }
 
       if (Number.isFinite(minS)) {
-        // Фиксированные поля в метрах: слева под откос и дугу 65°,
-        // справа под линейные размеры у забоя, сверху/снизу под размеры.
-        const boxMinS = minS - 7;
-        const boxMaxS = maxS + 5;
-        const boxMaxZ = maxZ + 3.5;
-        const boxMinZ = minZ - 3.5;
+        // Поля в метрах: для скважины — фиксированные (откос, дуга, размеры у забоя),
+        // для линии A–B — умеренный запас 2 м.
+        const padS = isLine ? 2 : 7;
+        const padSRight = isLine ? 2 : 5;
+        const padZ = isLine ? 2 : 3.5;
+        const boxMinS = minS - padS;
+        const boxMaxS = maxS + padSRight;
+        const boxMaxZ = maxZ + padZ;
+        const boxMinZ = minZ - padZ;
 
         // K — фиксированное увеличение логического рендера: шрифты, толщины
         // линий и выносы размеров растут пропорционально.
@@ -2172,14 +2405,20 @@ export function createSectionModal({ state, renderPlanSheet }) {
     }
 
     // Полоса «Условные обозначения» — верхняя часть нижнего блока.
-    // Четыре пункта в две строки по два: линии ПРГР и факт. карьера сверху,
-    // факт. и проект. скважины — снизу.
-    drawGostLegendGrid(g, L.frameLeft, L.legendTop, L.frameRight - L.frameLeft, L.legendH, pxPerMm, [
-      { kind: 'line', color: '#e11d48', text: 'ПРГР 2027 г.' },
-      { kind: 'line', color: '#000000', text: 'Фактическое положение карьера' },
-      { kind: 'well', color: '#2563eb', text: 'Фактическое положение скважины' },
-      { kind: 'well', color: '#e11d48', text: 'Проектное положение скважины' },
-    ]);
+    // Для линии A–B — только две поверхности; для скважины — 4 пункта в сетку 2×2.
+    const isLineScene = !!(scene && scene.mode === 'line');
+    const legendItems = isLineScene
+      ? [
+          { kind: 'line', color: '#e11d48', text: 'ПРГР 2027 г.' },
+          { kind: 'line', color: '#000000', text: 'Фактическое положение карьера' },
+        ]
+      : [
+          { kind: 'line', color: '#e11d48', text: 'ПРГР 2027 г.' },
+          { kind: 'line', color: '#000000', text: 'Фактическое положение карьера' },
+          { kind: 'well', color: '#2563eb', text: 'Фактическое положение скважины' },
+          { kind: 'well', color: '#e11d48', text: 'Проектное положение скважины' },
+        ];
+    drawGostLegendGrid(g, L.frameLeft, L.legendTop, L.frameRight - L.frameLeft, L.legendH, pxPerMm, legendItems);
 
     // Основная надпись (штамп) — нижняя часть нижнего блока.
     const wNum = scene && scene.well && scene.well.num != null && scene.well.num !== ''
@@ -2188,8 +2427,12 @@ export function createSectionModal({ state, renderPlanSheet }) {
     drawGostStamp(g, L, {
       author,
       signatureCanvas,
-      title: wNum ? `Разрез по скв. ${wNum}` : 'Разрез по скважине',
-      subtitle: bName ? `Блок: ${bName}` : '',
+      title: isLineScene
+        ? 'Разрез по линии A–B'
+        : (wNum ? `Разрез по скв. ${wNum}` : 'Разрез по скважине'),
+      subtitle: isLineScene
+        ? `Длина ${scene.len.toFixed(1)} м · азм. ${scene.az.toFixed(0)}°`
+        : (bName ? `Блок: ${bName}` : ''),
       scaleText: `1:${scaleDenom}`,
       sheetText: '1',
     });
@@ -2216,7 +2459,7 @@ export function createSectionModal({ state, renderPlanSheet }) {
   function renderWellsGrid() {
     if (!wellsGrid) return;
     wellsGrid.innerHTML = '';
-    if (!ctx || !ctx.wells.length) return;
+    if (!ctx || !ctx.wells || !ctx.wells.length) return;
     const cur = Math.max(0, selWell.selectedIndex);
     ctx.wells.forEach((w, i) => {
       const label = document.createElement('label');
@@ -2261,6 +2504,7 @@ export function createSectionModal({ state, renderPlanSheet }) {
 
   function openExportModal() {
     if (!ctx) return;
+    const isLine = ctx.mode === 'line';
     if (inpAuthor) inpAuthor.value = localStorage.getItem('section_export_author') || '';
     // «План блока» отмечен по умолчанию при каждом открытии окна экспорта.
     if (chkPlan) chkPlan.checked = true;
@@ -2269,6 +2513,13 @@ export function createSectionModal({ state, renderPlanSheet }) {
     if (inpPlanScale) inpPlanScale.value = '500';
     if (inpSectionScale) inpSectionScale.value = '100';
     if (selExportFormat) selExportFormat.value = 'auto';
+    // Для линии A–B план блока и выбор скважин не нужны — оставляем только
+    // масштаб разреза, исполнителя, подпись и формат.
+    const planRow = exportModal ? exportModal.querySelector('.section-export-plan-row') : null;
+    const quick = exportModal ? exportModal.querySelector('.section-export-quick') : null;
+    if (planRow) planRow.hidden = isLine;
+    if (quick) quick.hidden = isLine;
+    if (wellsGrid) wellsGrid.hidden = isLine;
     setExportStatus('');
     renderWellsGrid();
     signaturePad.clear();
@@ -2283,6 +2534,31 @@ export function createSectionModal({ state, renderPlanSheet }) {
   /** Сборка пакета листов и скачивание (PDF или PNG для одного листа). */
   function doExport() {
     if (!ctx) return;
+
+    // Режим линии A–B: один лист, без плана блока и выбора скважин.
+    if (ctx.mode === 'line') {
+      const author = inpAuthor ? inpAuthor.value.trim() : '';
+      localStorage.setItem('section_export_author', author);
+      const sig = signaturePad.getCanvas();
+      const sectionScale = Math.max(50, num(inpSectionScale && inpSectionScale.value) || 100);
+      const canvas = renderExportCanvas(author, sig, sectionScale);
+      if (!canvas) {
+        setExportStatus('Не удалось подготовить лист для экспорта');
+        return;
+      }
+      const asPng = selExportFormat && selExportFormat.value === 'png';
+      if (asPng) {
+        canvas.toBlob(blob => {
+          if (blob) downloadBlob(blob, 'razrez_AB.png');
+        }, 'image/png');
+      } else {
+        const blob = canvasesToPdfBlob([{ canvas, isLandscape: false }]);
+        if (blob) downloadBlob(blob, 'razrez_AB.pdf');
+      }
+      signaturePad.clear();
+      if (exportModal) exportModal.hidden = true;
+      return;
+    }
 
     const author = inpAuthor ? inpAuthor.value.trim() : '';
     localStorage.setItem('section_export_author', author);
@@ -2380,7 +2656,7 @@ export function createSectionModal({ state, renderPlanSheet }) {
   inpHalf.addEventListener('change', () => rebuild(true));
 
   function stepWell(delta) {
-    if (!ctx || !ctx.wells.length) return;
+    if (!ctx || !ctx.wells || !ctx.wells.length) return;
     const n = ctx.wells.length;
     selWell.selectedIndex = (selWell.selectedIndex + delta + n) % n;
     rebuild(true);
@@ -2409,6 +2685,27 @@ export function createSectionModal({ state, renderPlanSheet }) {
   // ── Открытие ──
   function open(context) {
     ctx = context;
+    const isLine = !!(context && context.mode === 'line');
+
+    // Заголовок и видимость контролов зависят от режима.
+    const titleEl = modal.querySelector('.section-title-text');
+    const wellRow = modal.querySelector('.section-well-row');
+    const halfLabel = inpHalf ? inpHalf.closest('label') : null;
+    if (isLine) {
+      // Ручные размеры от предыдущего разреза не должны оставаться на новом.
+      dimMemory.delete('free_section');
+      if (wellRow) wellRow.hidden = true;
+      if (halfLabel) halfLabel.hidden = true;
+      const p1 = context.p1, p2 = context.p2;
+      const L = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const az = ((Math.atan2(p2.x - p1.x, p2.y - p1.y) / DEG) + 360) % 360;
+      if (titleEl) titleEl.textContent = `Разрез A–B (${L.toFixed(1)} м · азм. ${az.toFixed(0)}°)`;
+    } else {
+      if (wellRow) wellRow.hidden = false;
+      if (halfLabel) halfLabel.hidden = false;
+      if (titleEl) titleEl.textContent = 'Разрез по скважине';
+    }
+
     signaturePad.clear();
     fitted = false;
     pending = [];

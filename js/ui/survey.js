@@ -5,7 +5,6 @@ import {
   hasSurveyRecords,
 } from '../surveyStore.js';
 import { downloadStrFile } from '../strWriter.js';
-import { createSectionModal } from './section.js';
 
 /** Автозапятая для глубины. 0 → завал, 1 → не отбур, 2..9 → X.0, 10..19 → XX.0, 20+ → делим. */
 function autoDepth(raw) {
@@ -132,7 +131,7 @@ function compareValues(a, b) {
   return String(a).localeCompare(String(b));
 }
 
-export function createSurveyModal({ state, onChanged, renderPlanSheet }) {
+export function createSurveyModal({ state, onChanged, renderPlanSheet, sectionModal }) {
   const modal = document.getElementById('surveyModal');
   const infoModal = document.getElementById('surveyInfoModal');
   const selLayer = document.getElementById('surveyLayer');
@@ -163,9 +162,8 @@ export function createSurveyModal({ state, onChanged, renderPlanSheet }) {
   let displayWells = [];      // отсортированная копия для рендера
   let data = {};
 
-  // Модал вертикального разреза по скважине (см. js/ui/section.js).
-  // renderPlanSheet — рендер листа плана для пакетного экспорта (план + разрезы).
-  const sectionModal = createSectionModal({ state, renderPlanSheet });
+  // Модал вертикального разреза по скважине (см. js/ui/section.js) —
+  // единый экземпляр, создаётся в app.js и передаётся сюда.
 
   // Сортировка
   let sortKey = null;   // 'num' | 'depth' | 'project' | 'angle' | null

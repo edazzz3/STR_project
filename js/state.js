@@ -4,7 +4,10 @@
 //     pts, groups,                                 // str/txt
 //     canvas, width, height, affine, userAffine }  // pdf
 //   { id, kind: 'dtm', name, visible, locked, resolved, waitingFor,
-//     pts, triangles, boundary, color, opacity }   // dtm
+//     verts: Float64Array|null,      // [x0,y0,z0, x1,y1,z1, ...] — вершины поверхности
+//     indices: Uint32Array|null,     // [i1,i2,i3, ...] — 0-based индексы треугольников
+//     rawIndices: Uint32Array|null,  // 1-based индексы из .dtm до материализации
+//     triCount, boundary, color, opacity }   // dtm
 // labelConfig — карта: { [streamId]: { fields: ['d3','d9'], round: false } }
 //   приоритет над STYLES[id].labelField; отсутствие ключа → дефолт из STYLES;
 //   { fields: [] } → ничего не показывать.

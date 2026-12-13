@@ -8,19 +8,21 @@
 /**
  * @param {string} text  содержимое .dtm
  * @param {boolean} swap поменять X/Y (то же преобразование, что и для .str)
- * @returns {{strName: string, boundary: Array<{x,y,z}>, triangles: Array<{id, v:number[], n:number[]}>}}
+ * @returns {{strName: string, boundary: Array<{x,y,z}>, rawIndices: Uint32Array, triCount: number}}
+ *   rawIndices — плоский массив 1-based номеров вершин [v1, v2, v3, ...] (по 3 на треугольник).
  */
 export function parseDtm(text, swap = false) {
   const lines = text.split(/\r?\n/);
   const strName = (lines[0] || '').split(',')[0].trim();
   const boundary = [];
-  const triangles = [];
+  // Плоский список 1-based индексов вершин: поля id и n треугольников нигде не используются.
+  const raw = [];
   let inObject = false;
 
   for (let n = 1; n < lines.length; n++) {
-    const raw = lines[n];
-    if (!raw || !raw.trim()) continue;
-    const f = raw.split(',').map(s => s.trim());
+    const line = lines[n];
+    if (!line || !line.trim()) continue;
+    const f = line.split(',').map(s => s.trim());
     const head = (f[0] || '').toUpperCase();
 
     // Начало секции объектов / триангуляции.
@@ -37,14 +39,13 @@ export function parseDtm(text, swap = false) {
       continue;
     }
 
-    // Треугольник: triId, v1, v2, v3, n1, n2, n3.
+    // Треугольник: triId, v1, v2, v3, n1, n2, n3 — берём только номера вершин.
     if (f.length < 4) continue;
     const id = parseInt(f[0], 10);
     const v1 = parseInt(f[1], 10), v2 = parseInt(f[2], 10), v3 = parseInt(f[3], 10);
     if (!Number.isFinite(id) || !Number.isFinite(v1) || !Number.isFinite(v2) || !Number.isFinite(v3)) continue;
-    const n1 = parseInt(f[4], 10), n2 = parseInt(f[5], 10), n3 = parseInt(f[6], 10);
-    triangles.push({ id, v: [v1, v2, v3], n: [n1, n2, n3] });
+    raw.push(v1, v2, v3);
   }
 
-  return { strName, boundary, triangles };
+  return { strName, boundary, rawIndices: new Uint32Array(raw), triCount: raw.length / 3 };
 }

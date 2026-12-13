@@ -19,6 +19,10 @@ const LITE_MAX_CANVAS_PIXELS = 8_000_000;
 export async function loadPdf(file, pageNum = 1, opts = {}) {
   const lib = window.pdfjsLib;
   if (!lib) throw new Error('pdf.js не загружен');
+  // Воркер pdf.js берём локально из vendor/, иначе в оффлайне он полезет на CDN.
+  if (lib.GlobalWorkerOptions && !lib.GlobalWorkerOptions.workerSrc) {
+    lib.GlobalWorkerOptions.workerSrc = './vendor/pdf/pdf.worker.min.js';
+  }
   // Если документ уже открыт вызывающим кодом — используем его напрямую.
   const doc = opts.doc || await lib.getDocument({ data: await file.arrayBuffer() }).promise;
   const page = await doc.getPage(pageNum);

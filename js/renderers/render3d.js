@@ -207,27 +207,27 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
   }
 
   /** Меш поверхности .dtm (без рёбер). */
-  function buildDtmMesh(L, v, theme) {
+  function buildDtmMesh(L, cx, cy, cz, theme) {
     // В lite-режиме («Режим контроллера») поверхность .dtm не строим вовсе:
     // BufferGeometry на десятки тысяч треугольников съедает десятки МБ ОЗУ
     // и секунды на сборку. При выключении lite-режима app.js пересоберёт сцену.
     if (liteNow()) return;
-    if (!L.resolved || !L.pts || !L.triangles || !L.triangles.length) return;
-    const positions = [];
-    for (const tri of L.triangles) {
-      const [i1, i2, i3] = tri.v;
-      const p1 = L.pts[i1], p2 = L.pts[i2], p3 = L.pts[i3];
-      if (!p1 || !p2 || !p3) continue;
-      for (const p of [p1, p2, p3]) {
-        const q = v(p);
-        positions.push(q.x, q.y, q.z);
-      }
+    if (!L.resolved || !L.verts || !L.indices || !L.triCount) return;
+
+    // Индексированная геометрия: вершины не дублируются по треугольникам.
+    // Координаты: X = восток, Y = вверх (это Z съёмки), Z = -север.
+    const verts = L.verts;
+    const pos = new Float32Array(verts.length);
+    for (let i = 0; i < verts.length; i += 3) {
+      pos[i] = verts[i] - cx;
+      pos[i + 1] = verts[i + 2] - cz;
+      pos[i + 2] = -(verts[i + 1] - cy);
     }
-    if (!positions.length) return;
 
     const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geom.computeVertexNormals();
+    geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geom.setIndex(new THREE.BufferAttribute(L.indices, 1));
+    // computeVertexNormals() не нужен: flatShading считает нормали граней в шейдере.
 
     // Лёгкий материал: Lambert вместо Standard (нет PBR-расчётов roughness/metalness).
     const mat = new THREE.MeshLambertMaterial({
@@ -667,24 +667,35 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
     camera.up.set(0, 1, 0);
     scene.background = new THREE.Color(themeNow() === 'dark' ? 0x0f172a : 0xf4f6f8);
 
-    // Центр считаем по ВСЕМ точкам (включая скрытые слои и скрытые стринги),
-    // чтобы при переключении видимости мир не смещался.
+    // Центр и габарит считаем по ВСЕМ точкам (включая скрытые слои и скрытые стринги),
+    // чтобы при переключении видимости мир не смещался. Один проход без flatMap —
+    // не создаём огромный временный массив объектов.
     const allLayers = layers.filter(L => L.kind === 'str' || L.kind === 'txt' || L.kind === 'dtm');
-    const allPts = allLayers.flatMap(L => L.pts || []);
-    if (!allPts.length) { requestRender(); return; }
+    let sx = 0, sy = 0, sz = 0, totalCount = 0;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
 
-    let sx = 0, sy = 0, sz = 0;
-    for (const p of allPts) { sx += p.x; sy += p.y; sz += p.z; }
-    const cx = sx / allPts.length, cy = sy / allPts.length, cz = sz / allPts.length;
+    const acc = (x, y, z) => {
+      sx += x; sy += y; sz += z; totalCount++;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    };
+
+    for (const L of allLayers) {
+      if (L.kind === 'dtm') {
+        const verts = L.verts;
+        if (!verts) continue;
+        for (let i = 0; i < verts.length; i += 3) acc(verts[i], verts[i + 1], verts[i + 2]);
+      } else if (L.pts) {
+        for (const p of L.pts) acc(p.x, p.y, p.z);
+      }
+    }
+    if (!totalCount) { requestRender(); return; }
+
+    const cx = sx / totalCount, cy = sy / totalCount, cz = sz / totalCount;
     const v = p => new THREE.Vector3(p.x - cx, p.z - cz, -(p.y - cy));
 
     // Габарит сцены — нужен для радиуса сфер-устьев скважин (InstancedMesh).
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const p of allPts) {
-      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
-      if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
-    }
     const extent = Math.max(maxX - minX, maxY - minY, maxZ - minZ) || 100;
     const collarRadius = Math.max(extent * 0.0018, 0.05);
 
@@ -693,7 +704,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
     // Строим ТОЛЬКО видимые слои (скрытые не попадают в сцену).
     for (const L of allLayers) {
       if (!L.visible) continue;
-      if (L.kind === 'dtm') { buildDtmMesh(L, v, theme); continue; }
+      if (L.kind === 'dtm') { buildDtmMesh(L, cx, cy, cz, theme); continue; }
       // В lite-режиме лениво готовим упрощённую геометрию линий.
       if (liteNow()) ensureLiteGeometry(L);
       buildLayerGeometry(L, v, theme, collarRadius);

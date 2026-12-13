@@ -55,7 +55,7 @@ export function createLayersPanel({ container, onChange, onDtmStyle }) {
         badge.className = 'layer-badge';
         badge.textContent = layer.resolved ? 'DTM' : 'DTM · ждёт .str';
         badge.title = layer.resolved
-          ? `Поверхность: ${layer.triangles.length} треуг.`
+          ? `Поверхность: ${layer.triCount || 0} треуг.`
           : `Ожидает ${layer.waitingFor}`;
       }
 

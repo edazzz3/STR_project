@@ -6,10 +6,12 @@ import { createFieldsModal } from './ui/fields.js';
 import { createStreamsModal } from './ui/streams.js';
 import { createGeorefModal } from './ui/georef.js';
 import { createPdfPagesModal } from './ui/pdfPages.js';
-import { createImportHandler } from './ui/importFiles.js';
+import { createImportHandler, summary } from './ui/importFiles.js';
 import { createSurveyModal } from './ui/survey.js';
+import { createSectionModal } from './ui/section.js';
 import { createPlanExport } from './ui/planExport.js';
 import { ensureLiteGeometry } from './parsers/strParser.js';
+import { loadSession, scheduleSaveSession } from './sessionStore.js';
 import { state } from './state.js';
 
 const $ = id => document.getElementById(id);
@@ -90,17 +92,25 @@ const r2 = createRender2d({
   getLiteMode: isLiteMode,
   onInfo: setInfo,
   onTap: (x, y) => georef.active && georef.tap(x, y),
+  // Линия разреза A–B выбрана на карте — открываем окно разрезов в режиме линии.
+  onSectionLine: (p1, p2) => {
+    $('sectionLineBtn').classList.remove('active');
+    sectionModal.open({ mode: 'line', p1, p2 });
+  },
 });
 
 const layersPanel = createLayersPanel({
   container: $('sidebar'),
   onChange: () => redraw(false),
   // Цвет/прозрачность конкретного .dtm: обновляем материал напрямую, без пересборки 3D.
-  onDtmStyle: layer => { if (r3) r3.setDtmLayerStyle(layer); },
+  onDtmStyle: layer => {
+    if (r3) r3.setDtmLayerStyle(layer);
+    scheduleSaveSession(state);
+  },
 });
 
 const fieldsModal = createFieldsModal({
-  onApply: () => { r2.draw(); },
+  onApply: () => { r2.draw(); scheduleSaveSession(state); },
 });
 
 const streamsModal = createStreamsModal({
@@ -114,12 +124,17 @@ const pdfPagesModal = createPdfPagesModal();
 // для пакетного экспорта «план блока + разрезы скважин» в один PDF.
 const planExport = createPlanExport({ state, r2, onInfo: setInfo });
 
+// Единый экземпляр окна разрезов: используется и из промера БВР, и из
+// произвольного разреза по линии A–B на 2D-карте.
+const sectionModal = createSectionModal({ state, renderPlanSheet: planExport.renderSheet });
+
 // onChanged — после импорта факт. данных из CSV перерисовываем 2D-план (факт. стволы).
 // renderPlanSheet — рендер листа плана, прокидывается в модал разреза.
 const surveyModal = createSurveyModal({
   state,
   onChanged: () => redraw(false),
   renderPlanSheet: planExport.renderSheet,
+  sectionModal,
 });
 
 const georefUI = createGeorefModal({
@@ -248,6 +263,8 @@ async function redraw(refit) {
     }
     catch (err) { setInfo('3D: ' + err.message); }
   }
+  // Автосохранение сессии: импорт, видимость/блокировка/удаление, привязка PDF, стринги.
+  scheduleSaveSession(state);
 }
 
 // ---------- ИМПОРТ ----------
@@ -271,6 +288,8 @@ $('surveyBtn').addEventListener('click', () => surveyModal.open());
 
 // ---------- ИЗМЕРЕНИЕ ----------
 $('measureBtn').addEventListener('click', async () => {
+  // Режим линии разреза и измерение взаимоисключающие.
+  cancelSectionLineMode();
   measureMode = !measureMode;
   $('measureBtn').classList.toggle('active', measureMode);
 
@@ -288,13 +307,55 @@ $('measureBtn').addEventListener('click', async () => {
   }
 });
 
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && measureMode) {
+// ---------- ПРОИЗВОЛЬНЫЙ РАЗРЕЗ A–B (2D) ----------
+/** Снимает режим выбора линии разреза (линия A–B на карте остаётся как ориентир). */
+function cancelSectionLineMode() {
+  const btn = $('sectionLineBtn');
+  if (btn) btn.classList.remove('active');
+  if (r2 && r2.setSectionLineMode) r2.setSectionLineMode(false);
+}
+
+$('sectionLineBtn').addEventListener('click', () => {
+  if (state.mode3d) {
+    setInfo('Произвольный разрез доступен в режиме 2D');
+    return;
+  }
+  if (!state.layers.some(L => L.kind === 'dtm' && L.resolved)) {
+    setInfo('Для разреза загрузите поверхность .dtm (в паре с .str)');
+    return;
+  }
+  // Выключаем конкурирующие режимы.
+  if (measureMode) {
     measureMode = false;
     $('measureBtn').classList.remove('active');
     r2.setMeasureMode(false);
     if (r3) r3.setMeasureMode(false);
   }
+  if (georef.active) georef.stop('Привязка отменена');
+
+  const btn = $('sectionLineBtn');
+  const willOn = !btn.classList.contains('active');
+  if (willOn) {
+    r2.setSectionLineMode(true);
+    btn.classList.add('active');
+  } else {
+    r2.setSectionLineMode(false);
+    r2.clearSectionLine();
+    btn.classList.remove('active');
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (measureMode) {
+    measureMode = false;
+    $('measureBtn').classList.remove('active');
+    r2.setMeasureMode(false);
+    if (r3) r3.setMeasureMode(false);
+  }
+  // Отмена режима линии разреза, если окно разрезов закрыто.
+  const secModal = $('sectionModal');
+  if (secModal && secModal.hidden) cancelSectionLineMode();
 });
 
 // ---------- ВИДЫ (3D) ----------
@@ -327,6 +388,8 @@ if (liteEl) {
 // ---------- 2D / 3D ----------
 $('mode3d').addEventListener('change', async e => {
   state.mode3d = e.target.checked;
+  // Произвольный разрез доступен только в 2D — снимаем режим при переходе в 3D.
+  cancelSectionLineMode();
   r2.setEnabled(!state.mode3d);
   r2.setMeasureMode(false);
   measureMode = false;
@@ -379,6 +442,27 @@ if ('serviceWorker' in navigator) {
 // ---------- Инициализация ----------
 r2.resize();
 syncSidebarBounds();
+
+// ---------- Восстановление сессии из IndexedDB ----------
+// Если пользователь ещё не успел загрузить файлы вручную — поднимаем сохранённые слои.
+(async () => {
+  try {
+    const saved = await loadSession();
+    if (!saved || state.layers.length !== 0) return;
+    state.layers = saved.layers;
+    state.activeId = saved.activeId;
+    state.labelConfig = saved.labelConfig || {};
+    state.hiddenStreams.clear();
+    for (const id of saved.hiddenStreams || []) state.hiddenStreams.add(id);
+    recomputePdfAffine();
+    layersPanel.render();
+    setInfo(summary(state));
+    r2.fit();
+    r2.draw();
+  } catch (err) {
+    console.warn('Не удалось восстановить сессию:', err);
+  }
+})();
 
 window.addEventListener('resize', syncSidebarBounds);
 if ('ResizeObserver' in window) {
