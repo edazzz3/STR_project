@@ -1,8 +1,22 @@
 // Единое состояние приложения.
 // layers — массив слоёв:
 //   { id, kind: 'pdf'|'str'|'txt', name, visible, locked,
-//     pts, groups,                                 // str/txt
+//     pts, groups,                                 // txt (объектный формат)
 //     canvas, width, height, affine, userAffine }  // pdf
+//   Плоский .str (flat: true) — без JS-объектов точек:
+//     { id, kind:'str', name, visible, locked, flat:true,
+//       ptCount, coords: Float64Array(ptCount*3),   // [x0,y0,z0, x1,y1,z1, ...]
+//       ptIds: Int32Array(ptCount),                 // ID стринга каждой точки
+//       records: Int32Array(recordCount),           // 0-based индекс точки | -1
+//       recordCount,
+//       groupCount, groupIds: Int32Array(groupCount),
+//       groupOffsets: Uint32Array(groupCount+1),    // [start .. end) точек стринга
+//       groupBboxes: Float64Array(groupCount*4),    // [minX,maxX,minY,maxY]
+//       groupTexts: Array<{gIdx,text,x,y}>,         // подписи centerD
+//       dMap: Map<number,string[]>,                 // D-поля только непустых точек
+//       drills: Map<number,{az,dip,depth,actual,end}>,
+//       header, bbox,
+//       liteIndices: Uint32Array|null, liteOffsets: Uint32Array|null }
 //   { id, kind: 'dtm', name, visible, locked, resolved, waitingFor,
 //     verts: Float64Array|null,      // [x0,y0,z0, x1,y1,z1, ...] — вершины поверхности
 //     indices: Uint32Array|null,     // [i1,i2,i3, ...] — 0-based индексы треугольников

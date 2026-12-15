@@ -4,7 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
-import { STYLES, DEFAULT_STYLE, ensureLiteGeometry } from '../parsers/strParser.js';
+import { STYLES, DEFAULT_STYLE, ensureLiteGeometry, buildGroupDrillFlags } from '../parsers/strParser.js';
 import { createPivot } from './pivot.js';
 
 const MS_COLOR = 0xff8800;
@@ -290,7 +290,138 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
    *  - устья скважин → ОДИН THREE.InstancedMesh.
    * Это сокращает число draw calls с сотен/тысяч до 2–4 на слой.
    */
-  function buildLayerGeometry(L, v, theme, collarRadius) {
+  /** Создаёт Three.js-объекты из собранных плоских массивов геометрии слоя. */
+  function finalizeLayerGeometry(linePos, lineCol, pointBuckets, collarPos, collarCol, collarRadius) {
+    // --- Один LineSegments на весь слой ---
+    if (linePos.length) {
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute(lineCol, 3));
+      content.add(new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ vertexColors: true })));
+    }
+
+    // --- Точки: один объект на каждый размер точки ---
+    for (const [size, bucket] of pointBuckets) {
+      if (!bucket.pos.length) continue;
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute(bucket.col, 3));
+      content.add(new THREE.Points(geom, new THREE.PointsMaterial({
+        size, sizeAttenuation: false, map: circleTex,
+        transparent: true, alphaTest: 0.5, vertexColors: true,
+      })));
+    }
+
+    // --- Устья скважин: один InstancedMesh на слой ---
+    if (collarPos.length) {
+      const geom = new THREE.SphereGeometry(collarRadius, 8, 6);
+      const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const mesh = new THREE.InstancedMesh(geom, mat, collarPos.length);
+      const m = new THREE.Matrix4();
+      for (let i = 0; i < collarPos.length; i++) {
+        m.makeTranslation(collarPos[i].x, collarPos[i].y, collarPos[i].z);
+        mesh.setMatrixAt(i, m);
+        mesh.setColorAt(i, collarCol[i]);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      // Инстансы разбросаны по всей сцене — общий bbox не считаем.
+      mesh.frustumCulled = false;
+      content.add(mesh);
+
+      // Невидимый прокси-объект для пика (точка вращения / измерение):
+      // InstancedMesh не участвует в ручном переборе точек, а Points — участвует.
+      // visible=false → draw call не создаётся, но traverse() его видит.
+      const pickGeom = new THREE.BufferGeometry();
+      const pickPos = [];
+      for (const q of collarPos) pickPos.push(q.x, q.y, q.z);
+      pickGeom.setAttribute('position', new THREE.Float32BufferAttribute(pickPos, 3));
+      const pickProxy = new THREE.Points(pickGeom, new THREE.PointsMaterial({ size: 1 }));
+      pickProxy.visible = false;
+      content.add(pickProxy);
+    }
+  }
+
+  /** Геометрия плоского .str-слоя (без JS-объектов точек). */
+  function buildFlatLayerGeometry(L, theme, collarRadius, cx, cy, cz) {
+    const coords = L.coords;
+    const groupCount = L.groupCount;
+    const groupIds = L.groupIds;
+    const groupOffsets = L.groupOffsets;
+    const drills = L.drills;
+    const drillFlags = buildGroupDrillFlags(L);
+    const lite = liteNow();
+
+    const linePos = [];
+    const lineCol = [];
+    const pointBuckets = new Map();
+    const collarPos = [];
+    const collarCol = [];
+
+    // Стволы скважин — отдельным проходом по Map (не сканируем все точки).
+    if (drills && drills.size > 0) {
+      for (const [pi, drill] of drills) {
+        const id = L.ptIds[pi];
+        if (isStreamHidden({ id }, L)) continue;
+        const st = styleFor({ id }, theme);
+        const col = new THREE.Color(st.color || '#888888');
+        const ax = coords[pi * 3] - cx, ay = coords[pi * 3 + 2] - cz, az = -(coords[pi * 3 + 1] - cy);
+        const e = drill.end;
+        const bx = e.x - cx, by = e.z - cz, bz = -(e.y - cy);
+        linePos.push(ax, ay, az, bx, by, bz);
+        lineCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+      }
+    }
+
+    for (let g = 0; g < groupCount; g++) {
+      const id = groupIds[g];
+      if (isStreamHidden({ id }, L)) continue;
+      const st = styleFor({ id }, theme);
+      const col = new THREE.Color(st.color || '#888888');
+      const start = groupOffsets[g], end = groupOffsets[g + 1];
+
+      if (st.kind === 'points') {
+        const size = Math.max(3, (st.size || 3) * 2);
+        let bucket = pointBuckets.get(size);
+        if (!bucket) { bucket = { pos: [], col: [] }; pointBuckets.set(size, bucket); }
+        const hasDrills = drillFlags[g] === 1;
+        for (let p = start; p < end; p++) {
+          if (hasDrills && !drills.has(p)) continue;
+          const qx = coords[p * 3] - cx, qy = coords[p * 3 + 2] - cz, qz = -(coords[p * 3 + 1] - cy);
+          // Устье скважины рисуем инстансом сферы, остальные точки — общим Points.
+          if (drills && drills.has(p)) { collarPos.push({ x: qx, y: qy, z: qz }); collarCol.push(col); continue; }
+          bucket.pos.push(qx, qy, qz);
+          bucket.col.push(col.r, col.g, col.b);
+        }
+      } else {
+        // Полилиния: lite-индексы или исходный диапазон точек.
+        const useLite = lite && L.liteOffsets && L.liteOffsets[g + 1] > L.liteOffsets[g];
+        if (useLite) {
+          const li = L.liteIndices, lo = L.liteOffsets;
+          for (let k = lo[g] + 1; k < lo[g + 1]; k++) {
+            const a = li[k - 1], b = li[k];
+            const ax = coords[a * 3] - cx, ay = coords[a * 3 + 2] - cz, az = -(coords[a * 3 + 1] - cy);
+            const bx = coords[b * 3] - cx, by = coords[b * 3 + 2] - cz, bz = -(coords[b * 3 + 1] - cy);
+            linePos.push(ax, ay, az, bx, by, bz);
+            lineCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+          }
+        } else {
+          for (let p = start + 1; p < end; p++) {
+            const a = p - 1, b = p;
+            const ax = coords[a * 3] - cx, ay = coords[a * 3 + 2] - cz, az = -(coords[a * 3 + 1] - cy);
+            const bx = coords[b * 3] - cx, by = coords[b * 3 + 2] - cz, bz = -(coords[b * 3 + 1] - cy);
+            linePos.push(ax, ay, az, bx, by, bz);
+            lineCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+          }
+        }
+      }
+    }
+
+    finalizeLayerGeometry(linePos, lineCol, pointBuckets, collarPos, collarCol, collarRadius);
+  }
+
+  function buildLayerGeometry(L, v, theme, collarRadius, cx, cy, cz) {
+    if (L.flat) { buildFlatLayerGeometry(L, theme, collarRadius, cx, cy, cz); return; }
     const { pts, groups } = L;
     const linePos = [];   // x,y,z — по 2 вершины на каждый отрезок
     const lineCol = [];   // r,g,b на каждую вершину
@@ -350,54 +481,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
       }
     }
 
-    // --- Один LineSegments на весь слой ---
-    if (linePos.length) {
-      const geom = new THREE.BufferGeometry();
-      geom.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
-      geom.setAttribute('color', new THREE.Float32BufferAttribute(lineCol, 3));
-      content.add(new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ vertexColors: true })));
-    }
-
-    // --- Точки: один объект на каждый размер точки ---
-    for (const [size, bucket] of pointBuckets) {
-      if (!bucket.pos.length) continue;
-      const geom = new THREE.BufferGeometry();
-      geom.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
-      geom.setAttribute('color', new THREE.Float32BufferAttribute(bucket.col, 3));
-      content.add(new THREE.Points(geom, new THREE.PointsMaterial({
-        size, sizeAttenuation: false, map: circleTex,
-        transparent: true, alphaTest: 0.5, vertexColors: true,
-      })));
-    }
-
-    // --- Устья скважин: один InstancedMesh на слой ---
-    if (collarPos.length) {
-      const geom = new THREE.SphereGeometry(collarRadius, 8, 6);
-      const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      const mesh = new THREE.InstancedMesh(geom, mat, collarPos.length);
-      const m = new THREE.Matrix4();
-      for (let i = 0; i < collarPos.length; i++) {
-        m.makeTranslation(collarPos[i].x, collarPos[i].y, collarPos[i].z);
-        mesh.setMatrixAt(i, m);
-        mesh.setColorAt(i, collarCol[i]);
-      }
-      mesh.instanceMatrix.needsUpdate = true;
-      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-      // Инстансы разбросаны по всей сцене — общий bbox не считаем.
-      mesh.frustumCulled = false;
-      content.add(mesh);
-
-      // Невидимый прокси-объект для пика (точка вращения / измерение):
-      // InstancedMesh не участвует в ручном переборе точек, а Points — участвует.
-      // visible=false → draw call не создаётся, но traverse() его видит.
-      const pickGeom = new THREE.BufferGeometry();
-      const pickPos = [];
-      for (const q of collarPos) pickPos.push(q.x, q.y, q.z);
-      pickGeom.setAttribute('position', new THREE.Float32BufferAttribute(pickPos, 3));
-      const pickProxy = new THREE.Points(pickGeom, new THREE.PointsMaterial({ size: 1 }));
-      pickProxy.visible = false;
-      content.add(pickProxy);
-    }
+    finalizeLayerGeometry(linePos, lineCol, pointBuckets, collarPos, collarCol, collarRadius);
   }
 
   const pivot = createPivot({
@@ -686,6 +770,10 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
         const verts = L.verts;
         if (!verts) continue;
         for (let i = 0; i < verts.length; i += 3) acc(verts[i], verts[i + 1], verts[i + 2]);
+      } else if (L.flat) {
+        // Плоский .str: центр и габариты по coords (как для .dtm).
+        const coords = L.coords;
+        for (let i = 0; i < coords.length; i += 3) acc(coords[i], coords[i + 1], coords[i + 2]);
       } else if (L.pts) {
         for (const p of L.pts) acc(p.x, p.y, p.z);
       }
@@ -707,7 +795,7 @@ export function createRender3d({ canvas, onInfo, getTheme, getHiddenStreams, get
       if (L.kind === 'dtm') { buildDtmMesh(L, cx, cy, cz, theme); continue; }
       // В lite-режиме лениво готовим упрощённую геометрию линий.
       if (liteNow()) ensureLiteGeometry(L);
-      buildLayerGeometry(L, v, theme, collarRadius);
+      buildLayerGeometry(L, v, theme, collarRadius, cx, cy, cz);
     }
 
     if (preserveCamera) {

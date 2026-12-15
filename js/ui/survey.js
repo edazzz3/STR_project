@@ -5,6 +5,7 @@ import {
   hasSurveyRecords,
 } from '../surveyStore.js';
 import { downloadStrFile } from '../strWriter.js';
+import { getStrPoint } from '../parsers/strParser.js';
 
 /** Автозапятая для глубины. 0 → завал, 1 → не отбур, 2..9 → X.0, 10..19 → XX.0, 20+ → делим. */
 function autoDepth(raw) {
@@ -46,8 +47,12 @@ function getStrLayers(state) {
 
 function getDrillStrings(layer) {
   const ids = new Set();
-  for (const g of layer.groups) {
-    if (g.idx.some(i => layer.pts[i].drill)) ids.add(g.id);
+  if (layer.flat) {
+    for (const pi of layer.drills.keys()) ids.add(layer.ptIds[pi]);
+  } else {
+    for (const g of layer.groups) {
+      if (g.idx.some(i => layer.pts[i].drill)) ids.add(g.id);
+    }
   }
   return [...ids].sort((a, b) => {
     const an = typeof a === 'number' ? a : 9999;
@@ -58,6 +63,13 @@ function getDrillStrings(layer) {
 
 function getWells(layer, stringId) {
   const wells = [];
+  if (layer.flat) {
+    // Порядок вставки в Map соответствует порядку в файле.
+    for (const pi of layer.drills.keys()) {
+      if (layer.ptIds[pi] === stringId) wells.push(getStrPoint(layer, pi));
+    }
+    return wells;
+  }
   for (const g of layer.groups) {
     if (g.id !== stringId) continue;
     for (const i of g.idx) {
@@ -278,6 +290,14 @@ export function createSurveyModal({ state, onChanged, renderPlanSheet, sectionMo
   function currentBlockName() {
     if (!currentLayer || currentStringId == null) return '';
     const sid = isNaN(+currentStringId) ? currentStringId : +currentStringId;
+    if (currentLayer.flat) {
+      for (const pi of currentLayer.drills.keys()) {
+        if (currentLayer.ptIds[pi] === sid) {
+          return (currentLayer.dMap.get(pi)?.[1]) || '';
+        }
+      }
+      return '';
+    }
     for (const g of currentLayer.groups) {
       if (g.id !== sid) continue;
       for (const i of g.idx) {

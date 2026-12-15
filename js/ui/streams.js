@@ -15,7 +15,11 @@ export function createStreamsModal({ onApply }) {
     for (const L of state.layers) {
       if (L.kind !== 'str' && L.kind !== 'txt') continue;
       if (L.locked) continue;
-      for (const g of L.groups) ids.add(g.id);
+      if (L.flat) {
+        for (let g = 0; g < L.groupCount; g++) ids.add(L.groupIds[g]);
+      } else {
+        for (const g of L.groups) ids.add(g.id);
+      }
     }
     return [...ids].sort((a, b) => {
       const an = typeof a === 'number' ? a : 9999;

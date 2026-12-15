@@ -37,7 +37,6 @@ function baseName(name) {
  * Без Map и без объектов {x,y,z} — только типизированные массивы.
  */
 function materializeDtm(dtmLayer, strLayer) {
-  const records = strLayer.records || [];
   const raw = dtmLayer.rawIndices;
   if (!raw || !raw.length) {
     dtmLayer.verts = new Float64Array(0);
@@ -49,9 +48,15 @@ function materializeDtm(dtmLayer, strLayer) {
     return;
   }
 
+  // Плоский .str: records[k] — 0-based индекс точки или -1 (разделитель/битая строка).
+  const records = strLayer.records;
+  const coords = strLayer.coords;
+  const ptCount = strLayer.ptCount;
+  const recCount = strLayer.recordCount != null ? strLayer.recordCount : records.length;
+
   // ptToLocal[индекс точки в .str] → локальный индекс вершины в .dtm (-1 = ещё нет).
-  const ptToLocal = new Int32Array(strLayer.pts.length).fill(-1);
-  const vertsBuf = new Float64Array(Math.min(strLayer.pts.length, raw.length) * 3);
+  const ptToLocal = new Int32Array(ptCount).fill(-1);
+  const vertsBuf = new Float64Array(Math.min(ptCount, raw.length) * 3);
   const idxBuf = new Uint32Array(raw.length);
   let vertCount = 0;
   let idxWrite = 0;
@@ -60,23 +65,22 @@ function materializeDtm(dtmLayer, strLayer) {
   const localOf = (pi) => {
     let li = ptToLocal[pi];
     if (li < 0) {
-      const p = strLayer.pts[pi];
       li = vertCount++;
       ptToLocal[pi] = li;
       const o = li * 3;
-      vertsBuf[o] = p.x;
-      vertsBuf[o + 1] = p.y;
-      vertsBuf[o + 2] = p.z;
+      vertsBuf[o] = coords[pi * 3];
+      vertsBuf[o + 1] = coords[pi * 3 + 1];
+      vertsBuf[o + 2] = coords[pi * 3 + 2];
     }
     return li;
   };
 
   for (let t = 0; t < raw.length; t += 3) {
-    const p1 = records[raw[t] - 1];
-    const p2 = records[raw[t + 1] - 1];
-    const p3 = records[raw[t + 2] - 1];
-    if (p1 == null || p2 == null || p3 == null) continue;
-    if (!strLayer.pts[p1] || !strLayer.pts[p2] || !strLayer.pts[p3]) continue;
+    const r1 = raw[t] - 1, r2 = raw[t + 1] - 1, r3 = raw[t + 2] - 1;
+    if (r1 < 0 || r1 >= recCount || r2 < 0 || r2 >= recCount || r3 < 0 || r3 >= recCount) continue;
+    const p1 = records[r1], p2 = records[r2], p3 = records[r3];
+    if (p1 < 0 || p2 < 0 || p3 < 0) continue;
+    if (p1 >= ptCount || p2 >= ptCount || p3 >= ptCount) continue;
     idxBuf[idxWrite++] = localOf(p1);
     idxBuf[idxWrite++] = localOf(p2);
     idxBuf[idxWrite++] = localOf(p3);
@@ -203,7 +207,7 @@ export function summary(state) {
         ? `DTM: ${L.name} (${L.triCount || 0} треуг.)`
         : `DTM: ${L.name} (ожидает ${L.waitingFor})`;
     }
-    return `${L.name}: точек ${L.pts.length}, линий ${L.groups.length}`;
+    return `${L.name}: точек ${L.ptCount ?? (L.pts ? L.pts.length : 0)}, линий ${L.groupCount ?? (L.groups ? L.groups.length : 0)}`;
   });
   return parts.join(' | ') + '. Нажмите на точку, чтобы увидеть данные.';
 }
@@ -296,11 +300,25 @@ export function createImportHandler({
           const layer = {
             id: newLayerId(), kind: 'str', name: f.name,
             visible: true, locked: false,
-            pts: result.pts, groups: result.groups,
-            header: result.header,
+            // Плоский формат на TypedArray (см. state.js).
+            flat: true,
+            ptCount: result.ptCount,
+            coords: result.coords,
+            ptIds: result.ptIds,
             records: result.records,
+            recordCount: result.recordCount,
+            groupCount: result.groupCount,
+            groupIds: result.groupIds,
+            groupOffsets: result.groupOffsets,
+            groupBboxes: result.groupBboxes,
+            groupTexts: result.groupTexts,
+            dMap: result.dMap,
+            drills: result.drills,
+            header: result.header,
             // bbox слоя и стрингов посчитан парсером — нужен 2D-рендеру для отсечения.
             bbox: result.bbox,
+            liteIndices: result.liteIndices,
+            liteOffsets: result.liteOffsets,
           };
           state.layers.push(layer);
           // Резолвим ожидающие .dtm, которые ждали именно этот .str.

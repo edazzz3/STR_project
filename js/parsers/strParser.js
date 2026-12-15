@@ -1,4 +1,5 @@
-// Парсер .str (Surpac). Логика перенесена из исходного index.html без изменений.
+// Парсер .str (Surpac). Плоский формат на TypedArray: точки каждого стринга
+// идут подряд, поэтому слой описывается массивами без сотен тысяч JS-объектов.
 
 // kind: 'line' — линия, 'points' — точка (может быть устьем скважины со стволом).
 // labelField: какое значение показывать рядом с точкой: 'z' | 'd1' | 'd3' | ...
@@ -55,6 +56,9 @@ export const STR_FIELDS = {
   26: '№ блока',
 };
 
+// Общий пустой массив D-полей: не создаём новый на каждую точку рельефа.
+const EMPTY_D = [];
+
 // ── Хелперы ──
 const numField = v => {
   if (v == null || v === '') return null;
@@ -73,6 +77,26 @@ export function centroid(P) {
   if (Math.abs(A) < 1e-9) {
     return { x: P.reduce((s, p) => s + p.x, 0) / P.length,
              y: P.reduce((s, p) => s + p.y, 0) / P.length };
+  }
+  return { x: cx / (3 * A), y: cy / (3 * A) };
+}
+
+/** Центроид полигона по плоским координатам в диапазоне [start .. end). */
+function centroidFlat(coords, start, end) {
+  const n = end - start;
+  if (n <= 0) return { x: 0, y: 0 };
+  let A = 0, cx = 0, cy = 0;
+  for (let i = 0; i < n; i++) {
+    const p = start + i, q = start + ((i + 1) % n);
+    const px = coords[p * 3], py = coords[p * 3 + 1];
+    const qx = coords[q * 3], qy = coords[q * 3 + 1];
+    const w = px * qy - qx * py;
+    A += w; cx += (px + qx) * w; cy += (py + qy) * w;
+  }
+  if (Math.abs(A) < 1e-9) {
+    let sx = 0, sy = 0;
+    for (let i = start; i < end; i++) { sx += coords[i * 3]; sy += coords[i * 3 + 1]; }
+    return { x: sx / n, y: sy / n };
   }
   return { x: cx / (3 * A), y: cy / (3 * A) };
 }
@@ -129,14 +153,97 @@ export function simplifyPolyline2D(points, tolerance) {
 }
 
 /**
- * Лениво строит упрощённую геометрию линий слоя .str для lite-режима.
- * Для каждой группы-линии с числом точек > 4 сохраняет `g.liteIdx` —
- * массив индексов в `layer.pts` (подмножество `g.idx`). Исходные `g.idx`
- * и координаты точек не меняются: расчёты/разрезы/экспорт используют их.
- * Идемпотентна: повторные вызовы не пересчитывают уже готовые группы.
+ * Упрощение полилинии по плоским координатам в диапазоне [start .. end).
+ * Возвращает массив абсолютных индексов точек (в layer.coords), которые нужно
+ * оставить. Без промежуточных массивов объектов и без Map.
+ */
+function simplifyFlatIndices(coords, start, end, tolerance) {
+  const n = end - start;
+  if (n <= 2) {
+    const out = [];
+    for (let i = start; i < end; i++) out.push(i);
+    return out;
+  }
+  const tol2 = tolerance * tolerance;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const stack = [[0, n - 1]];
+  while (stack.length) {
+    const [first, last] = stack.pop();
+    if (last - first < 2) continue;
+    const ax = coords[(start + first) * 3], ay = coords[(start + first) * 3 + 1];
+    const bx = coords[(start + last) * 3], by = coords[(start + last) * 3 + 1];
+    const dx = bx - ax, dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    let maxDist2 = -1, maxIdx = -1;
+    for (let i = first + 1; i < last; i++) {
+      const px = coords[(start + i) * 3] - ax, py = coords[(start + i) * 3 + 1] - ay;
+      let d2;
+      if (len2 === 0) {
+        d2 = px * px + py * py;
+      } else {
+        let t = (px * dx + py * dy) / len2;
+        if (t < 0) t = 0; else if (t > 1) t = 1;
+        const ex = px - t * dx, ey = py - t * dy;
+        d2 = ex * ex + ey * ey;
+      }
+      if (d2 > maxDist2) { maxDist2 = d2; maxIdx = i; }
+    }
+    if (maxDist2 > tol2) {
+      keep[maxIdx] = 1;
+      stack.push([first, maxIdx], [maxIdx, last]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(start + i);
+  return out;
+}
+
+/**
+ * Лениво строит упрощённую геометрию линий слоя для lite-режима.
+ * Для плоского .str пишет результат в layer.liteIndices / layer.liteOffsets.
+ * Для .txt (без layer.flat) — прежняя ветка с g.liteIdx.
+ * Идемпотентна: повторные вызовы не пересчитывают уже готовые данные.
  */
 export function ensureLiteGeometry(layer) {
-  if (!layer || !layer.groups || !layer.pts) return;
+  if (!layer) return;
+
+  // ── Плоский .str ──
+  if (layer.flat) {
+    if (layer.liteOffsets) return;
+    const gc = layer.groupCount;
+    const off = layer.groupOffsets;
+    const ids = layer.groupIds;
+    const coords = layer.coords;
+    const liteOffsets = new Uint32Array(gc + 1);
+    let liteIndices = new Uint32Array(1024);
+    let liteLen = 0;
+    for (let g = 0; g < gc; g++) {
+      const start = off[g], end = off[g + 1];
+      const st = STYLES[ids[g]];
+      const isLine = !st || st.kind === 'line';
+      // Точки (устья скважин и т.п.) не упрощаем — иначе потеряем данные.
+      if (!isLine || end - start <= 4) { liteOffsets[g + 1] = liteLen; continue; }
+      const kept = simplifyFlatIndices(coords, start, end, 0.5);
+      if (kept.length >= end - start) { liteOffsets[g + 1] = liteLen; continue; }
+      if (liteLen + kept.length > liteIndices.length) {
+        let cap = liteIndices.length;
+        while (cap < liteLen + kept.length) cap *= 2;
+        const nb = new Uint32Array(cap);
+        nb.set(liteIndices);
+        liteIndices = nb;
+      }
+      for (let k = 0; k < kept.length; k++) liteIndices[liteLen++] = kept[k];
+      liteOffsets[g + 1] = liteLen;
+    }
+    layer.liteIndices = liteIndices.slice(0, liteLen);
+    layer.liteOffsets = liteOffsets;
+    return;
+  }
+
+  // ── .txt (объектный формат) ──
+  if (!layer.groups || !layer.pts) return;
   for (const g of layer.groups) {
     if (g.liteIdx !== undefined) continue;
     const st = STYLES[g.id];
@@ -161,13 +268,13 @@ export function ensureLiteGeometry(layer) {
  *             наклон отрицательный вниз (−90° = вертикально вниз).
  * Глубина — по стволу (не проекция).
  */
-function computeDrill(p) {
-  const az  = numField(p.d[8]);    // D9
-  const dip = numField(p.d[9]);    // D10
+function computeDrill(d, x, y, z) {
+  const az  = numField(d[8]);    // D9
+  const dip = numField(d[9]);    // D10
   if (az == null || dip == null) return null;
 
-  const d23 = numField(p.d[22]);   // D23
-  const d4  = numField(p.d[3]);    // D4
+  const d23 = numField(d[22]);   // D23
+  const d4  = numField(d[3]);    // D4
   const depth = d23 != null ? d23 : d4;
   if (depth == null || depth === 0) return null;
 
@@ -183,100 +290,278 @@ function computeDrill(p) {
   return {
     az, dip, depth,
     actual: d23 != null,
-    end: { x: p.x + dx, y: p.y + dy, z: p.z + dz },
+    end: { x: x + dx, y: y + dy, z: z + dz },
   };
 }
 
+// ── Байтовый сканер ──
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const cp1251Decoder = new TextDecoder('windows-1251');
+
+/** Декодирует срез байтов: UTF-8, при ошибке — Windows-1251. */
+function decodeSlice(u8, start, end) {
+  const sub = u8.subarray(start, end);
+  try { return utf8Decoder.decode(sub); }
+  catch { return cp1251Decoder.decode(sub); }
+}
+
+/** Индекс конца строки (до \r или \n). */
+function findLineEnd(u8, p, len) {
+  while (p < len && u8[p] !== 13 && u8[p] !== 10) p++;
+  return p;
+}
+
+/** Позиция начала следующей строки (после \r\n / \n / \r). */
+function nextLine(u8, p, len) {
+  if (p < len && u8[p] === 13) p++;
+  if (p < len && u8[p] === 10) p++;
+  return p;
+}
+
 /**
- * Служебная строка осей Surpac: `0, 0.000, ...` (id=0 и 6 нулевых полей).
+ * Быстрый сканер одного числа (знак, целая часть, дробная, экспонента e/E).
+ * Возвращает { ok, value, pos }.
+ */
+function scanNumber(u8, p, end) {
+  while (p < end && (u8[p] === 32 || u8[p] === 9)) p++;
+  let sign = 1;
+  if (p < end && u8[p] === 45) { sign = -1; p++; }
+  else if (p < end && u8[p] === 43) { p++; }
+  let intPart = 0, hasDigits = false;
+  while (p < end && u8[p] >= 48 && u8[p] <= 57) {
+    intPart = intPart * 10 + (u8[p] - 48);
+    hasDigits = true;
+    p++;
+  }
+  let frac = 0, fracDiv = 1;
+  if (p < end && u8[p] === 46) {
+    p++;
+    while (p < end && u8[p] >= 48 && u8[p] <= 57) {
+      frac = frac * 10 + (u8[p] - 48);
+      fracDiv *= 10;
+      hasDigits = true;
+      p++;
+    }
+  }
+  let exp = 0, expSign = 1, hasExp = false;
+  if (p < end && (u8[p] === 101 || u8[p] === 69)) {
+    p++;
+    if (p < end && u8[p] === 45) { expSign = -1; p++; }
+    else if (p < end && u8[p] === 43) { p++; }
+    let expDigits = false;
+    while (p < end && u8[p] >= 48 && u8[p] <= 57) {
+      exp = exp * 10 + (u8[p] - 48);
+      expDigits = true;
+      p++;
+    }
+    if (expDigits) hasExp = true;
+  }
+  if (!hasDigits) return { ok: false, value: 0, pos: p };
+  let value = sign * (intPart + frac / fracDiv);
+  if (hasExp) value *= Math.pow(10, expSign * exp);
+  return { ok: true, value, pos: p };
+}
+
+/**
+ * Читает первые `count` полей через запятую. Возвращает { ok, vals, pos },
+ * где pos — позиция сразу после последнего прочитанного числа.
+ */
+function scanFields(u8, p, end, count) {
+  const vals = [];
+  let pos = p;
+  for (let i = 0; i < count; i++) {
+    const r = scanNumber(u8, pos, end);
+    if (!r.ok) return { ok: false, vals, pos };
+    vals.push(r.value);
+    pos = r.pos;
+    while (pos < end && (u8[pos] === 32 || u8[pos] === 9)) pos++;
+    if (i < count - 1) {
+      if (pos >= end || u8[pos] !== 44) return { ok: false, vals, pos };
+      pos++;
+    }
+  }
+  return { ok: true, vals, pos };
+}
+
+/**
+ * Служебная строка осей Surpac: `0, 0.000, ...` (id=0 и 6+ нулевых полей).
  * Она не входит в 1-based таблицу записей, используемую .dtm.
  */
-function isAxisLine(line) {
-  if (!line) return false;
-  const f = line.split(',').map(s => s.trim());
-  if (f.length < 7) return false;
-  if (parseInt(f[0], 10) !== 0) return false;
-  for (let i = 1; i < f.length; i++) {
-    if (f[i] === '') continue;
-    if (parseFloat(f[i]) !== 0) return false;
+function isAxisLineBytes(u8, p, end) {
+  const fields = [];
+  let pos = p;
+  while (true) {
+    let q = pos;
+    while (q < end && (u8[q] === 32 || u8[q] === 9)) q++;
+    let fieldEnd = q;
+    while (fieldEnd < end && u8[fieldEnd] !== 44) fieldEnd++;
+    fields.push({ start: q, end: fieldEnd });
+    if (fieldEnd >= end) break;
+    pos = fieldEnd + 1;
+  }
+  if (fields.length < 7) return false;
+  const f0 = scanNumber(u8, fields[0].start, fields[0].end);
+  if (!f0.ok || Math.trunc(f0.value) !== 0) return false;
+  for (let i = 1; i < fields.length; i++) {
+    const f = fields[i];
+    let empty = true;
+    for (let k = f.start; k < f.end; k++) {
+      if (u8[k] !== 32 && u8[k] !== 9) { empty = false; break; }
+    }
+    if (empty) continue;
+    const r = scanNumber(u8, f.start, f.end);
+    if (!r.ok || r.value !== 0) return false;
   }
   return true;
 }
 
+// ── Растущие буферы ──
+function growF64(a) { const b = new Float64Array(a.length * 2); b.set(a); return b; }
+function growI32(a) { const b = new Int32Array(a.length * 2); b.set(a); return b; }
+function growU32(a) { const b = new Uint32Array(a.length * 2); b.set(a); return b; }
+
 /**
- * @param {string} text  содержимое файла
- * @param {boolean} swap поменять X/Y
- * @returns {{pts: Array, groups: Array, header: string, records: Array<number|null>, recordCount: number, bbox: Object|null}}
- *   pts:    {id, x, y, z, d:[D1,...], drill?: {az, dip, depth, actual, end}}
- *   groups: подряд идущие записи с одним номером стринга {id, idx[], text?, center?, bbox?}
- *   records: 1-based таблица записей .str; records[k-1] = индекс в pts | null (разделитель).
- *            Нужна для материализации вершин .dtm. Пустые строки слот не занимают.
- *   bbox:   {minX, maxX, minY, maxY} всего слоя (null — нет точек). Считается один раз
- *           при парсинге и используется 2D-рендером для отсечения по экрану.
+ * Быстрый байтовый парсер .str — за один проход, без split/map по всему файлу.
+ * @param {Uint8Array} u8  содержимое .str
+ * @param {boolean} swap   поменять X/Y
+ * @returns плоская структура слоя .str (см. комментарий в state.js)
  */
-export function parseStr(text, swap = false) {
-  const pts = [], groups = [], records = [];
-  let cur = null;
-  const lines = text.split(/\r?\n/);
-  const header = lines[0] || '';
-  // Строка 0 — заголовок, строка 1 — служебная ось (если есть). Записи начинаются после них.
-  const start = isAxisLine(lines[1]) ? 2 : 1;
-  for (let n = start; n < lines.length; n++) {
-    const raw = lines[n];
-    if (!raw || !raw.trim()) continue;               // пустые строки не занимают слот
-    const f = raw.split(',').map(s => s.trim());
-    const id = parseInt(f[0], 10);
-    if (f.length < 4 || isNaN(id)) { records.push(null); continue; }
-    if (id === 0) { cur = null; records.push(null); continue; } // 0 = конец стринга / разделитель
-    const a = parseFloat(f[1]), b = parseFloat(f[2]), z = parseFloat(f[3]);
-    if (isNaN(a) || isNaN(b) || isNaN(z)) { records.push(null); continue; }
-    const x = swap ? a : b;                          // в файле: Y, X, Z
-    const y = swap ? b : a;
-    if (!cur || cur.id !== id) { cur = { id, idx: [] }; groups.push(cur); }
-    cur.idx.push(pts.length);
-    records.push(pts.length);
-    pts.push({ id, x, y, z, d: f.slice(4) });        // d[0]=D1 ... d[25]=D26
+export function parseStrBytes(u8, swap = false) {
+  const len = u8.length;
+  let pos = 0;
+
+  // Заголовок — первая строка.
+  const headerEnd = findLineEnd(u8, 0, len);
+  const header = decodeSlice(u8, 0, headerEnd);
+  pos = nextLine(u8, headerEnd, len);
+
+  // Строка 1 — служебная ось Surpac? Если да — пропускаем (не в records).
+  if (pos < len) {
+    const l1End = findLineEnd(u8, pos, len);
+    if (isAxisLineBytes(u8, pos, l1End)) pos = nextLine(u8, l1End, len);
   }
 
-  // ── Скважины: считаем стволы по D9/D10/D23/D4 ──
-  for (const p of pts) {
-    const st = STYLES[p.id];
-    if (!st || st.kind !== 'points') continue;
-    const drill = computeDrill(p);
-    if (drill) p.drill = drill;
-  }
+  let coords = new Float64Array(4096 * 3);
+  let ptIds = new Int32Array(4096);
+  let records = new Int32Array(4096);
+  let groupIds = new Int32Array(1024);
+  let groupOffsets = new Uint32Array(1025);
+  let ptCount = 0;
+  let recordCount = 0;
+  let groupCount = 0;
+  let curId = null;
+  const dMap = new Map();
+  const drills = new Map();
 
-  // подпись в центре контура (D-поле) — один раз
-  for (const g of groups) {
-    const st = STYLES[g.id];
-    if (st && st.centerD) {
-      const P = g.idx.map(i => pts[i]);
-      g.text = P.map(p => p.d[st.centerD - 1]).find(Boolean) || '';
-      g.center = centroid(P);
+  while (pos < len) {
+    const end = findLineEnd(u8, pos, len);
+    // Пустая/пробельная строка — пропускаем (не занимает слот records).
+    let q = pos;
+    while (q < end && (u8[q] === 32 || u8[q] === 9)) q++;
+    if (q >= end) { pos = nextLine(u8, end, len); continue; }
+
+    const r = scanFields(u8, q, end, 4);
+    if (!r.ok) {
+      if (r.vals.length >= 1 && Math.trunc(r.vals[0]) === 0) curId = null;
+      if (recordCount >= records.length) records = growI32(records);
+      records[recordCount++] = -1;
+      pos = nextLine(u8, end, len);
+      continue;
     }
+    const id = Math.trunc(r.vals[0]);
+    if (id === 0) {
+      curId = null;
+      if (recordCount >= records.length) records = growI32(records);
+      records[recordCount++] = -1;
+      pos = nextLine(u8, end, len);
+      continue;
+    }
+    const a = r.vals[1], b = r.vals[2], z = r.vals[3];
+    const x = swap ? a : b;   // в файле: Y, X, Z
+    const y = swap ? b : a;
+
+    // Новая группа (стринг) — точки идут подряд.
+    if (curId === null || curId !== id) {
+      curId = id;
+      if (groupCount >= groupIds.length) groupIds = growI32(groupIds);
+      groupIds[groupCount] = id;
+      if (groupCount >= groupOffsets.length) groupOffsets = growU32(groupOffsets);
+      groupOffsets[groupCount] = ptCount;
+      groupCount++;
+    }
+
+    // Запись точки в плоские буферы.
+    if (ptCount * 3 + 3 > coords.length) coords = growF64(coords);
+    if (ptCount >= ptIds.length) ptIds = growI32(ptIds);
+    coords[ptCount * 3] = x;
+    coords[ptCount * 3 + 1] = y;
+    coords[ptCount * 3 + 2] = z;
+    ptIds[ptCount] = id;
+    const ptIdx = ptCount;
+    ptCount++;
+
+    if (recordCount >= records.length) records = growI32(records);
+    records[recordCount++] = ptIdx;
+
+    // D-поля после 4-й запятой: декодируем только непустой хвост.
+    let dPos = r.pos;
+    while (dPos < end && (u8[dPos] === 32 || u8[dPos] === 9)) dPos++;
+    if (dPos < end && u8[dPos] === 44) dPos++;
+    let hasContent = false;
+    for (let k = dPos; k < end; k++) {
+      const c = u8[k];
+      if (c !== 32 && c !== 9 && c !== 44) { hasContent = true; break; }
+    }
+    if (hasContent) {
+      const dArr = decodeSlice(u8, dPos, end).split(',').map(s => s.trim());
+      dMap.set(ptIdx, dArr);
+      const st = STYLES[id];
+      if (st && st.kind === 'points') {
+        const drill = computeDrill(dArr, x, y, z);
+        if (drill) drills.set(ptIdx, drill);
+      }
+    }
+
+    pos = nextLine(u8, end, len);
   }
 
-  // ── Bounding box: считается один раз при парсинге (для отсечения по экрану) ──
-  // В bbox стринга включаем и концы стволов скважин, чтобы не отсечь их при culling.
+  // Завершаем groupOffsets: groupCount + 1 записей.
+  if (groupCount >= groupOffsets.length) groupOffsets = growU32(groupOffsets);
+  groupOffsets[groupCount] = ptCount;
+
+  // Обрезаем буферы по фактической длине.
+  const coordsOut = coords.slice(0, ptCount * 3);
+  const ptIdsOut = ptIds.slice(0, ptCount);
+  const recordsOut = records.slice(0, recordCount);
+  const groupIdsOut = groupIds.slice(0, groupCount);
+  const groupOffsetsOut = groupOffsets.slice(0, groupCount + 1);
+
+  // ── Bbox стрингов и всего слоя (включая концы стволов скважин) ──
+  const groupBboxes = new Float64Array(groupCount * 4);
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const g of groups) {
-    let gminX = Infinity, gmaxX = -Infinity, gminY = -Infinity, gmaxY = -Infinity;
-    for (const i of g.idx) {
-      const p = pts[i];
-      if (p.x < gminX) gminX = p.x;
-      if (p.x > gmaxX) gmaxX = p.x;
-      if (p.y < gminY) gminY = p.y;
-      if (p.y > gmaxY) gmaxY = p.y;
-      if (p.drill) {
-        const e = p.drill.end;
+  for (let g = 0; g < groupCount; g++) {
+    const start = groupOffsetsOut[g], end = groupOffsetsOut[g + 1];
+    let gminX = Infinity, gmaxX = -Infinity, gminY = Infinity, gmaxY = -Infinity;
+    for (let p = start; p < end; p++) {
+      const px = coordsOut[p * 3], py = coordsOut[p * 3 + 1];
+      if (px < gminX) gminX = px;
+      if (px > gmaxX) gmaxX = px;
+      if (py < gminY) gminY = py;
+      if (py > gmaxY) gmaxY = py;
+      const dr = drills.get(p);
+      if (dr) {
+        const e = dr.end;
         if (e.x < gminX) gminX = e.x;
         if (e.x > gmaxX) gmaxX = e.x;
         if (e.y < gminY) gminY = e.y;
         if (e.y > gmaxY) gmaxY = e.y;
       }
     }
-    if (gminX === Infinity) continue;
-    g.bbox = { minX: gminX, maxX: gmaxX, minY: gminY, maxY: gmaxY };
+    if (gminX === Infinity) { gminX = 0; gmaxX = 0; gminY = 0; gmaxY = 0; }
+    groupBboxes[g * 4] = gminX;
+    groupBboxes[g * 4 + 1] = gmaxX;
+    groupBboxes[g * 4 + 2] = gminY;
+    groupBboxes[g * 4 + 3] = gmaxY;
     if (gminX < minX) minX = gminX;
     if (gmaxX > maxX) maxX = gmaxX;
     if (gminY < minY) minY = gminY;
@@ -284,5 +569,92 @@ export function parseStr(text, swap = false) {
   }
   const bbox = minX === Infinity ? null : { minX, maxX, minY, maxY };
 
-  return { pts, groups, header, records, recordCount: records.length, bbox };
+  // ── Подписи в центре контура (centerD) ──
+  const groupTexts = [];
+  for (let g = 0; g < groupCount; g++) {
+    const st = STYLES[groupIdsOut[g]];
+    if (!st || !st.centerD) continue;
+    const start = groupOffsetsOut[g], end = groupOffsetsOut[g + 1];
+    let text = '';
+    for (let p = start; p < end; p++) {
+      const d = dMap.get(p);
+      if (d && d[st.centerD - 1]) { text = d[st.centerD - 1]; break; }
+    }
+    const c = centroidFlat(coordsOut, start, end);
+    groupTexts.push({ gIdx: g, text, x: c.x, y: c.y });
+  }
+
+  return {
+    flat: true,
+    ptCount,
+    coords: coordsOut,
+    ptIds: ptIdsOut,
+    records: recordsOut,
+    recordCount,
+    groupCount,
+    groupIds: groupIdsOut,
+    groupOffsets: groupOffsetsOut,
+    groupBboxes,
+    groupTexts,
+    dMap,
+    drills,
+    header,
+    bbox,
+    liteIndices: null,
+    liteOffsets: null,
+  };
+}
+
+/**
+ * Строковый парсер .str (фолбэк на основном потоке). Возвращает ту же плоскую
+ * структуру, что и parseStrBytes.
+ */
+export function parseStr(text, swap = false) {
+  return parseStrBytes(new TextEncoder().encode(text), swap);
+}
+
+/**
+ * Собирает объект точки по индексу для одиночного клика/подсветки/UI.
+ * @param {object} layer плоский .str-слой
+ * @param {number} idx   индекс точки в layer.coords
+ */
+export function getStrPoint(layer, idx) {
+  const c = layer.coords;
+  const id = layer.ptIds[idx];
+  const d = (layer.dMap && layer.dMap.get(idx)) || EMPTY_D;
+  const drill = layer.drills && layer.drills.get(idx);
+  return {
+    id,
+    x: c[idx * 3],
+    y: c[idx * 3 + 1],
+    z: c[idx * 3 + 2],
+    d,
+    drill,
+    _layerId: layer.id,
+    _ptIdx: idx,
+  };
+}
+
+/**
+ * Флаги «в группе есть скважины» для плоского слоя: Uint8Array(groupCount).
+ * Строится один раз бинарным поиском по groupOffsets — без сканирования точек.
+ */
+export function buildGroupDrillFlags(layer) {
+  // Кэшируем на слое: флаги не меняются после парсинга.
+  if (layer._drillFlags) return layer._drillFlags;
+  const gc = layer.groupCount;
+  const flags = new Uint8Array(gc);
+  if (!layer.drills || !layer.drills.size) { layer._drillFlags = flags; return flags; }
+  const off = layer.groupOffsets;
+  for (const [pi] of layer.drills) {
+    let lo = 0, hi = gc - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (pi < off[mid]) hi = mid - 1;
+      else if (pi >= off[mid + 1]) lo = mid + 1;
+      else { flags[mid] = 1; break; }
+    }
+  }
+  layer._drillFlags = flags;
+  return flags;
 }

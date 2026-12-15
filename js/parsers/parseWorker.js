@@ -1,7 +1,7 @@
 // Web Worker: декодирование и парсинг тяжёлых .str/.dtm в фоне.
 // Модуль подключается как `new Worker(url, { type: 'module' })`.
-import { parseStr, ensureLiteGeometry } from './strParser.js';
-import { parseDtm } from './dtmParser.js';
+import { parseStrBytes, ensureLiteGeometry } from './strParser.js';
+import { parseDtmBytes } from './dtmParser.js';
 
 /** Декодирование буфера: UTF-8, при ошибке — Windows-1251 (как в readText). */
 function decodeBuffer(buf) {
@@ -15,14 +15,10 @@ function decodeBuffer(buf) {
 self.onmessage = ({ data }) => {
   const { id, kind, buffer, swap, liteMode } = data || {};
   try {
-    // Замеры этапов для диагностической панели (perfDiag).
-    const tDecode0 = performance.now();
-    const text = decodeBuffer(buffer);
-    const tDecode = performance.now() - tDecode0;
-
     if (kind === 'str') {
+      // .str парсим прямо по байтам — без декодирования в строку (tDecode = 0).
       const tParse0 = performance.now();
-      const result = parseStr(text, !!swap);
+      const result = parseStrBytes(new Uint8Array(buffer), !!swap);
       const tParse = performance.now() - tParse0;
       // Упрощённую геометрию для lite-режима тоже считаем в фоне.
       let tLite = 0;
@@ -31,15 +27,23 @@ self.onmessage = ({ data }) => {
         ensureLiteGeometry(result);
         tLite = performance.now() - tLite0;
       }
-      self.postMessage({ id, ok: true, result, timing: { tDecode, tParse, tLite } });
+      // Передаём все ArrayBuffer результата без копирования (Transferable).
+      const transfer = [
+        result.coords.buffer, result.ptIds.buffer, result.records.buffer,
+        result.groupIds.buffer, result.groupOffsets.buffer, result.groupBboxes.buffer,
+      ];
+      if (result.liteIndices) transfer.push(result.liteIndices.buffer);
+      if (result.liteOffsets) transfer.push(result.liteOffsets.buffer);
+      self.postMessage({ id, ok: true, result, timing: { tDecode: 0, tParse, tLite } }, transfer);
       return;
     }
 
     if (kind === 'dtm') {
+      // .dtm парсим прямо по байтам — без декодирования в строку (tDecode = 0).
       const tParse0 = performance.now();
-      const result = parseDtm(text, !!swap);
+      const result = parseDtmBytes(new Uint8Array(buffer), !!swap);
       const tParse = performance.now() - tParse0;
-      const timing = { tDecode, tParse, tLite: 0 };
+      const timing = { tDecode: 0, tParse, tLite: 0 };
       // rawIndices передаём без копирования (Transferable).
       if (result.rawIndices && result.rawIndices.buffer) {
         self.postMessage({ id, ok: true, result, timing }, [result.rawIndices.buffer]);

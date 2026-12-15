@@ -1,7 +1,7 @@
 // Экспорт плана БВР на лист А4 (PNG / PDF) — офлайн, без сторонних библиотек.
 // Лист рисуется в offscreen-canvas в листовых пикселях (200 DPI), затем
 // сохраняется как PNG либо упаковывается в минимальный PDF 1.4 через JPEG.
-import { STYLES } from '../parsers/strParser.js';
+import { STYLES, getStrPoint } from '../parsers/strParser.js';
 import { loadSurvey } from '../surveyStore.js';
 
 // ── Лист А4 (200 DPI) ────────────────────────────────────────────────────────
@@ -131,6 +131,12 @@ function blockNameFromLayer(L) {
  */
 function findBlockName() {
   for (const L of visibleDataLayers()) {
+    if (L.flat) {
+      for (const pi of L.drills.keys()) {
+        if (!isStreamHidden({ id: L.ptIds[pi] }, L)) return blockNameFromLayer(L);
+      }
+      continue;
+    }
     for (const gr of L.groups) {
       if (isStreamHidden(gr, L)) continue;
       for (const i of gr.idx) {
@@ -240,6 +246,15 @@ function collectWellBounds() {
   let found = false;
 
   for (const L of visibleDataLayers()) {
+    if (L.flat) {
+      for (const [pi, drill] of L.drills) {
+        if (isStreamHidden({ id: L.ptIds[pi] }, L)) continue;
+        found = true;
+        box.add(L.coords[pi * 3], L.coords[pi * 3 + 1]);
+        if (drill.end) box.add(drill.end.x, drill.end.y);
+      }
+      continue;
+    }
     for (const gr of L.groups) {
       if (isStreamHidden(gr, L)) continue;
       for (const i of gr.idx) {
@@ -269,6 +284,15 @@ function collectAllBounds() {
   const box = makeBox();
 
   for (const L of visibleDataLayers()) {
+    if (L.flat) {
+      for (let g = 0; g < L.groupCount; g++) {
+        if (isStreamHidden({ id: L.groupIds[g] }, L)) continue;
+        const o = g * 4;
+        box.add(L.groupBboxes[o], L.groupBboxes[o + 2]);
+        box.add(L.groupBboxes[o + 1], L.groupBboxes[o + 3]);
+      }
+      continue;
+    }
     for (const gr of L.groups) {
       if (isStreamHidden(gr, L)) continue;
       for (const i of gr.idx) {
@@ -331,6 +355,13 @@ function collectWells() {
   const out = [];
   const seen = new Set();
   for (const L of visibleDataLayers()) {
+    if (L.flat) {
+      for (const pi of L.drills.keys()) {
+        if (isStreamHidden({ id: L.ptIds[pi] }, L)) continue;
+        out.push(getStrPoint(L, pi));
+      }
+      continue;
+    }
     for (const gr of L.groups) {
       if (isStreamHidden(gr, L)) continue;
       for (const i of gr.idx) {
@@ -463,8 +494,89 @@ function drawPdfLayer(g, L, cam, lw, lh, area) {
   g.restore();
 }
 
+/** Плоский .str: линии, контурные подписи, стволы скважин и точки (устья). */
+function drawFlatDataLayer(g, L, X, Y) {
+  const coords = L.coords;
+  const groupCount = L.groupCount;
+  const groupIds = L.groupIds;
+  const groupOffsets = L.groupOffsets;
+  const drills = L.drills;
+
+  // Pass 0: линии (полные точки, без liteIndices).
+  for (let gr = 0; gr < groupCount; gr++) {
+    const id = groupIds[gr];
+    if (isStreamHidden({ id }, L)) continue;
+    const st = styleFor({ id });
+    if (st.kind !== 'line') continue;
+    g.strokeStyle = printColor(st.color);
+    g.lineWidth = st.width || 2;
+    g.beginPath();
+    let started = false;
+    const start = groupOffsets[gr], end = groupOffsets[gr + 1];
+    for (let pi = start; pi < end; pi++) {
+      const sx = X(coords[pi * 3]), sy = Y(coords[pi * 3 + 1]);
+      if (!started) { g.moveTo(sx, sy); started = true; }
+      else g.lineTo(sx, sy);
+    }
+    g.stroke();
+  }
+
+  // Контурные подписи.
+  if (L.groupTexts) {
+    for (const gt of L.groupTexts) {
+      if (!gt.text) continue;
+      const id = groupIds[gt.gIdx];
+      if (isStreamHidden({ id }, L)) continue;
+      const st = styleFor({ id });
+      if (st.kind !== 'line') continue;
+      g.fillStyle = printColor(st.color);
+      g.font = '15px "Times New Roman", Times, serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText(gt.text, X(gt.x), Y(gt.y));
+    }
+  }
+
+  // Стволы скважин: устье → забой.
+  if (drills && drills.size > 0) {
+    for (const [pi, drill] of drills) {
+      const id = L.ptIds[pi];
+      if (isStreamHidden({ id }, L)) continue;
+      if (!drill.end) continue;
+      const st = styleFor({ id });
+      g.strokeStyle = printColor(st.color);
+      g.lineWidth = st.width || 2;
+      g.beginPath();
+      g.moveTo(X(coords[pi * 3]), Y(coords[pi * 3 + 1]));
+      g.lineTo(X(drill.end.x), Y(drill.end.y));
+      g.stroke();
+    }
+  }
+
+  // Pass 1: точки (устья скважин).
+  for (let gr = 0; gr < groupCount; gr++) {
+    const id = groupIds[gr];
+    if (isStreamHidden({ id }, L)) continue;
+    const st = styleFor({ id });
+    if (st.kind !== 'points') continue;
+    const start = groupOffsets[gr], end = groupOffsets[gr + 1];
+    let isDrillGroup = false;
+    for (let pi = start; pi < end; pi++) {
+      if (drills.has(pi)) { isDrillGroup = true; break; }
+    }
+    g.fillStyle = printColor(st.color);
+    for (let pi = start; pi < end; pi++) {
+      if (isDrillGroup && !drills.has(pi)) continue;
+      g.beginPath();
+      g.arc(X(coords[pi * 3]), Y(coords[pi * 3 + 1]), st.size || 2, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+}
+
 /** Слой .str/.txt: линии, стволы скважин и точки (устья). */
 function drawDataLayer(g, L, X, Y) {
+  if (L.flat) { drawFlatDataLayer(g, L, X, Y); return; }
   const { pts, groups } = L;
   const visibleGroups = groups.filter(gr => !isStreamHidden(gr, L));
 
@@ -654,6 +766,30 @@ function drawWellLabel(g, p, sx, sy, bx, by, fact) {
 function drawWellLabels(g, X, Y) {
   const seen = new Set();
   for (const L of visibleDataLayers()) {
+    if (L.flat) {
+      if (!L.drills || L.drills.size === 0) continue;
+      for (let gr = 0; gr < L.groupCount; gr++) {
+        const id = L.groupIds[gr];
+        if (isStreamHidden({ id }, L)) continue;
+        // Индекс скважины внутри стринга — часть ключа промера (см. survey.js).
+        let wellIdx = 0;
+        const start = L.groupOffsets[gr], end = L.groupOffsets[gr + 1];
+        for (let pi = start; pi < end; pi++) {
+          if (!L.drills.has(pi)) continue;
+          const idx = wellIdx++;
+          const p = getStrPoint(L, pi);
+          const fact = factValues(L, { id }, p, idx);
+          const drill = L.drills.get(pi);
+          const endPt = drill && drill.end;
+          drawWellLabel(
+            g, p, X(p.x), Y(p.y),
+            endPt ? X(endPt.x) : null, endPt ? Y(endPt.y) : null,
+            fact
+          );
+        }
+      }
+      continue;
+    }
     for (const gr of L.groups) {
       if (isStreamHidden(gr, L)) continue;
       // Индекс скважины внутри стринга — часть ключа промера (см. survey.js).

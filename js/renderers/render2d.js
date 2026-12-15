@@ -1,6 +1,6 @@
 // 2D-рендер на canvas: слои PDF (снизу), затем STR и TXT (сверху). Камера, pick, измерения.
 // Жесты и зум — в ./input.js
-import { STYLES, DEFAULT_STYLE, ensureLiteGeometry } from '../parsers/strParser.js';
+import { STYLES, DEFAULT_STYLE, ensureLiteGeometry, getStrPoint, buildGroupDrillFlags } from '../parsers/strParser.js';
 import { worldToPdf } from '../parsers/pdfOverlay.js';
 import { createInput } from './input.js';
 import { createRender2dWebgl } from '../render2dWebgl.js';
@@ -38,6 +38,8 @@ const LITE_MIN_STR_PX = 5;
 // Один гигантский путь вызывает многосекундный зависон при растеризации
 // на мобильных GPU (PowerVR / Skia), поэтому батч режется на чанки.
 const STROKE_CHUNK = 500;
+// Общий пустой массив D-полей для плоских точек без данных.
+const EMPTY_D = [];
 
 const fmtZ = z => String(Number((+z).toFixed(3)));
 const fmtShort = v => {
@@ -97,13 +99,15 @@ export function createRender2d({
   // WebGL-слой под 2D-канвасом: линии, стволы скважин и точки.
   // Если WebGL недоступен — webgl === null, работает запасной Canvas 2D.
   const webglCanvas = document.getElementById('canvas2dWebgl');
-  const webgl = createRender2dWebgl(webglCanvas);
   // Ключ актуальности буферов WebGL: пересобираем только при изменении данных/слоёв/темы/liteMode.
   let webglKey = '';
   let dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
   const view = { s: 1, cx: 0, cy: 0, ox: 0, oy: 0 };
   let enabled = true;
   let highlighted = null;
+  // Есть ли на верхнем 2D-канвасе контент (PDF/подписи/подсветка/измерение/разрез).
+  // Если нет — CSS-transform не применяем, а на завершении жеста достаточно кадра WebGL.
+  let overlayHasContent = false;
 
   // Быстрый путь жеста: во время движения двигаем канвас аппаратным CSS-transform,
   // а векторы перерисовываем один раз после остановки.
@@ -123,6 +127,8 @@ export function createRender2d({
   const themeNow = () => (getTheme ? getTheme() : 'light');
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
   const liteNow = () => (getLiteMode ? getLiteMode() : false);
+  // WebGL-слой создаётся после liteNow: в lite-режиме antialias отключаем (экономия GPU).
+  const webgl = createRender2dWebgl(webglCanvas, { antialias: !liteNow() });
 
   // Защита от повторного рендера: несколько синхронных render() за один тик
   // схлопываются в один кадр через requestAnimationFrame.
@@ -208,7 +214,9 @@ export function createRender2d({
       if (L.kind !== 'str' && L.kind !== 'txt') continue;
       // Флаг блокировки входит в ключ: на locked-слое скрытые стринги показываются,
       // поэтому при блокировке/разблокировке буферы WebGL должны пересобраться.
-      parts.push(L.id + ':' + (L.locked ? 1 : 0) + ':' + (L.pts ? L.pts.length : 0) + ':' + (L.groups ? L.groups.length : 0));
+      const ptN = L.ptCount ?? (L.pts ? L.pts.length : 0);
+      const grN = L.groupCount ?? (L.groups ? L.groups.length : 0);
+      parts.push(L.id + ':' + (L.locked ? 1 : 0) + ':' + ptN + ':' + grN);
     }
     const hidden = hiddenNow();
     const hs = hidden && hidden.size ? Array.from(hidden).sort().join(',') : '';
@@ -292,6 +300,8 @@ export function createRender2d({
    * (например, .txt). Результат кэшируется на объектах слоя/группы.
    */
   function ensureLayerBbox(L) {
+    // Плоский .str: bbox посчитан парсером.
+    if (L.flat) return L.bbox;
     if (L.bbox !== undefined) return L.bbox;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const g of L.groups) {
@@ -331,9 +341,10 @@ export function createRender2d({
    */
   function labelsTooDense(L) {
     const b = L.bbox;
-    if (!b || L.pts.length < 2) return false;
+    const n = L.ptCount ?? (L.pts ? L.pts.length : 0);
+    if (!b || n < 2) return false;
     const span = Math.max((b.maxX - b.minX) * view.s, (b.maxY - b.minY) * view.s);
-    const spacing = span / Math.sqrt(L.pts.length);
+    const spacing = span / Math.sqrt(n);
     return spacing < LABEL_MIN_SPACING;
   }
 
@@ -346,6 +357,19 @@ export function createRender2d({
   function bounds() {
     let mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity;
     for (const L of dataLayers()) {
+      // Плоский .str: границы по bbox стрингов, без перебора всех точек.
+      if (L.flat) {
+        const gb = L.groupBboxes;
+        for (let g = 0; g < L.groupCount; g++) {
+          if (isStreamHidden({ id: L.groupIds[g] }, L)) continue;
+          const o = g * 4;
+          if (gb[o] < mnx) mnx = gb[o];
+          if (gb[o + 1] > mxx) mxx = gb[o + 1];
+          if (gb[o + 2] < mny) mny = gb[o + 2];
+          if (gb[o + 3] > mxy) mxy = gb[o + 3];
+        }
+        continue;
+      }
       const skip = hiddenPtIdx(L);
       for (let i = 0; i < L.pts.length; i++) {
         if (skip.has(i)) continue;
@@ -420,8 +444,12 @@ export function createRender2d({
     const W = innerWidth, H = innerHeight;
     const tx = (baseCam.cx - view.cx) * view.s + W / 2 + view.ox - k * (W / 2 + baseCam.ox);
     const ty = (view.cy - baseCam.cy) * view.s + H / 2 + view.oy - k * (H / 2 + baseCam.oy);
-    // Верхний прозрачный 2D-канвас двигаем быстрым CSS-transform.
-    cv.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    // Верхний прозрачный 2D-канвас двигаем CSS-transform только если на нём есть контент.
+    // Пустой канвас не трогаем — это экономит композитинг на каждом кадре жеста.
+    const useWebgl = !!webgl && pdfLayers().length === 0;
+    if (!useWebgl || overlayHasContent) {
+      cv.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    }
     // WebGL-слой НЕ масштабируем через CSS (иначе линии «мылятся»):
     // перерисовываем его на GPU в реальном времени, не чаще раза за кадр.
     scheduleWebglFrame();
@@ -436,9 +464,22 @@ export function createRender2d({
     baseCam = null;
     transformed = false;
     cv.style.transform = '';
-    // Одна перерисовка на завершение жеста (render() схлопывает повторы в один кадр).
-    // Она же синхронно обновляет WebGL-слой.
-    if (needDraw) render();
+    const useWebgl = !!webgl && pdfLayers().length === 0;
+    if (needDraw) {
+      if (useWebgl && !overlayHasContent) {
+        // Верхний 2D-канвас пуст — достаточно одного кадра WebGL без полного renderNow().
+        const bgHex = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
+        const tWgl0 = performance.now();
+        webgl.render(view, innerWidth, innerHeight, dpr, bgHex);
+        gestureWglSum += performance.now() - tWgl0;
+        gestureWglCount++;
+        lastRenderNowMs = performance.now() - tCommit0;
+      } else {
+        // Одна перерисовка на завершение жеста (render() схлопывает повторы в один кадр).
+        // Она же синхронно обновляет WebGL-слой.
+        render();
+      }
+    }
     // Жест завершён — можно обновить отложенные текстовые данные.
     gestureActive = false;
     flushInfo();
@@ -475,8 +516,268 @@ export function createRender2d({
     ctx.restore();
   }
 
+  /** Pass 2: подсветка выбранной точки (рисуется даже при WebGL-векторах). */
+  function drawHighlight(L, pts, groups) {
+    if (!highlighted || !pts.includes(highlighted)) return;
+    const hi = pts.indexOf(highlighted);
+    let hidden = false;
+    for (const g of groups) {
+      if (!g.idx.includes(hi)) continue;
+      if (isStreamHidden(g, L)) hidden = true;
+      else {
+        const isDrillGroup = g.idx.some(idx => pts[idx].drill);
+        if (isDrillGroup && !highlighted.drill) hidden = true;
+      }
+      break;
+    }
+    if (hidden) return;
+    const st = STYLES[highlighted.id] || (highlighted.id === 'txt' ? TXT_STYLE : DEFAULT_STYLE);
+    const baseR = st.kind === 'points' ? st.size : 3;
+    const [sx, sy] = toScreen(highlighted);
+    ctx.strokeStyle = themeNow() === 'dark' ? HL_COLOR_DARK : HL_COLOR_LIGHT;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, baseR + HL_EXTRA, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  /** Пересекается ли bbox группы g (плоский слой) с областью vb? */
+  function bboxIntersectsFlat(gb, g, vb) {
+    const o = g * 4;
+    return !(gb[o + 1] < vb.minX || gb[o] > vb.maxX || gb[o + 3] < vb.minY || gb[o + 2] > vb.maxY);
+  }
+
+  /** Подписи полей для плоской точки (по id стринга и D-массиву). */
+  function labelsForFlat(id, d) {
+    const cfg = (getLabelConfig() || {})[id];
+    if (cfg) return { fields: cfg.fields || [], round: !!cfg.round };
+    const st = STYLES[id];
+    if (st && st.labelField) return { fields: [st.labelField], round: false };
+    return { fields: [], round: false };
+  }
+
+  /** Значение поля для плоской точки. */
+  function fieldValueFlat(d, z, key, round) {
+    if (!key) return '';
+    if (key === 'z') {
+      if (z == null || !Number.isFinite(+z)) return '';
+      return round ? fmtRound1(z) : fmtZ(z);
+    }
+    const m = /^d(\d+)$/.exec(key);
+    if (m) {
+      const v = d[+m[1] - 1];
+      if (v == null || v === '') return '';
+      return round ? fmtRound1(v) : fmtShort(v);
+    }
+    return '';
+  }
+
+  /** Pass 2 для плоского слоя: кольцо подсветки выбранной точки. */
+  function drawFlatHighlight(L) {
+    const p = highlighted;
+    if (!p || p._layerId !== L.id) return;
+    if (isStreamHidden({ id: p.id }, L)) return;
+    const st = STYLES[p.id] || DEFAULT_STYLE;
+    const baseR = st.kind === 'points' ? st.size : 3;
+    const sx = (p.x - view.cx) * view.s + innerWidth / 2 + view.ox;
+    const sy = innerHeight / 2 - (p.y - view.cy) * view.s + view.oy;
+    ctx.strokeStyle = themeNow() === 'dark' ? HL_COLOR_DARK : HL_COLOR_LIGHT;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, baseR + HL_EXTRA, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  /** Отрисовка плоского .str-слоя (без JS-объектов точек). */
+  function drawFlatLayer(L, vb, skipVectors) {
+    const coords = L.coords;
+    const groupCount = L.groupCount;
+    const groupIds = L.groupIds;
+    const groupOffsets = L.groupOffsets;
+    const gb = L.groupBboxes;
+    const dMap = L.dMap;
+    const drills = L.drills;
+    const drillFlags = buildGroupDrillFlags(L);
+
+    const showLabels = !labelsTooDense(L) && !(liteNow() && view.s < LITE_LABEL_MIN_SCALE);
+
+    // Быстрый выход: векторы рисует WebGL, подписей нет — только подсветка.
+    if (skipVectors && !showLabels) {
+      if (highlighted && highlighted._layerId === L.id) drawFlatHighlight(L);
+      return;
+    }
+
+    if (liteNow()) ensureLiteGeometry(L);
+
+    // Стиль группы кэшируется по id стринга.
+    const styleCache = new Map();
+    const stOf = id => {
+      let st = styleCache.get(id);
+      if (!st) { st = styleFor({ id }); styleCache.set(id, st); }
+      return st;
+    };
+
+    // Pass 0: линии (только если векторы рисует Canvas 2D).
+    if (!skipVectors) {
+      const buckets = new Map();
+      for (let g = 0; g < groupCount; g++) {
+        const id = groupIds[g];
+        if (isStreamHidden({ id }, L)) continue;
+        const st = stOf(id);
+        if (st.kind !== 'line') continue;
+        if (!bboxIntersectsFlat(gb, g, vb)) continue;
+        if (liteNow()) {
+          const o = g * 4;
+          const bw = (gb[o + 1] - gb[o]) * view.s;
+          const bh = (gb[o + 3] - gb[o + 2]) * view.s;
+          if (bw < LITE_MIN_STR_PX && bh < LITE_MIN_STR_PX) continue;
+        }
+        const width = st.width || 2;
+        const key = st.color + '|' + width;
+        let bucket = buckets.get(key);
+        if (!bucket) { bucket = { color: st.color, width, groups: [] }; buckets.set(key, bucket); }
+        bucket.groups.push(g);
+      }
+      const decim = liteNow() ? LITE_DECIM_PX : DECIM_PX;
+      for (const bucket of buckets.values()) {
+        ctx.strokeStyle = bucket.color;
+        ctx.lineWidth = bucket.width;
+        ctx.beginPath();
+        let segCount = 0;
+        for (const g of bucket.groups) {
+          const start = groupOffsets[g], end = groupOffsets[g + 1];
+          const useLite = liteNow() && L.liteOffsets && L.liteOffsets[g + 1] > L.liteOffsets[g];
+          let lastSx = 0, lastSy = 0, started = false;
+          if (useLite) {
+            const li = L.liteIndices, lo = L.liteOffsets;
+            const n = lo[g + 1] - lo[g];
+            for (let k = 0; k < n; k++) {
+              const p = li[lo[g] + k];
+              const sx = (coords[p * 3] - view.cx) * view.s + innerWidth / 2 + view.ox;
+              const sy = innerHeight / 2 - (coords[p * 3 + 1] - view.cy) * view.s + view.oy;
+              if (!started) { ctx.moveTo(sx, sy); lastSx = sx; lastSy = sy; started = true; continue; }
+              if (k < n - 1 && Math.abs(sx - lastSx) < decim && Math.abs(sy - lastSy) < decim) continue;
+              ctx.lineTo(sx, sy); lastSx = sx; lastSy = sy; segCount++;
+              if (segCount >= STROKE_CHUNK) { ctx.stroke(); ctx.beginPath(); ctx.moveTo(sx, sy); segCount = 0; }
+            }
+          } else {
+            const n = end - start;
+            for (let k = 0; k < n; k++) {
+              const p = start + k;
+              const sx = (coords[p * 3] - view.cx) * view.s + innerWidth / 2 + view.ox;
+              const sy = innerHeight / 2 - (coords[p * 3 + 1] - view.cy) * view.s + view.oy;
+              if (!started) { ctx.moveTo(sx, sy); lastSx = sx; lastSy = sy; started = true; continue; }
+              if (k < n - 1 && Math.abs(sx - lastSx) < decim && Math.abs(sy - lastSy) < decim) continue;
+              ctx.lineTo(sx, sy); lastSx = sx; lastSy = sy; segCount++;
+              if (segCount >= STROKE_CHUNK) { ctx.stroke(); ctx.beginPath(); ctx.moveTo(sx, sy); segCount = 0; }
+            }
+          }
+        }
+        ctx.stroke();
+      }
+    }
+
+    // Контурные подписи из groupTexts.
+    if (showLabels && L.groupTexts && L.groupTexts.length) {
+      for (const gt of L.groupTexts) {
+        if (!gt.text) continue;
+        const id = groupIds[gt.gIdx];
+        if (isStreamHidden({ id }, L)) continue;
+        const st = stOf(id);
+        if (st.kind !== 'line') continue;
+        if (!bboxIntersectsFlat(gb, gt.gIdx, vb)) continue;
+        const sx = (gt.x - view.cx) * view.s + innerWidth / 2 + view.ox;
+        const sy = innerHeight / 2 - (gt.y - view.cy) * view.s + view.oy;
+        ctx.fillStyle = st.color;
+        ctx.font = `15px ${FONT}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(gt.text, sx, sy);
+      }
+    }
+
+    // Стволы скважин (только если векторы рисует Canvas 2D).
+    if (!skipVectors && drills && drills.size > 0) {
+      for (const [pi, drill] of drills) {
+        const id = L.ptIds[pi];
+        if (isStreamHidden({ id }, L)) continue;
+        const st = stOf(id);
+        const sx = (coords[pi * 3] - view.cx) * view.s + innerWidth / 2 + view.ox;
+        const sy = innerHeight / 2 - (coords[pi * 3 + 1] - view.cy) * view.s + view.oy;
+        const ex = (drill.end.x - view.cx) * view.s + innerWidth / 2 + view.ox;
+        const ey = innerHeight / 2 - (drill.end.y - view.cy) * view.s + view.oy;
+        ctx.strokeStyle = st.color;
+        ctx.lineWidth = st.width || 2;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+      }
+    }
+
+    // Pass 1: точки + подписи полей.
+    for (let g = 0; g < groupCount; g++) {
+      const id = groupIds[g];
+      if (isStreamHidden({ id }, L)) continue;
+      const st = stOf(id);
+      if (st.kind !== 'points') continue;
+      if (!bboxIntersectsFlat(gb, g, vb)) continue;
+      const start = groupOffsets[g], end = groupOffsets[g + 1];
+      const hasDrills = drillFlags[g] === 1;
+
+      if (!skipVectors) {
+        ctx.fillStyle = st.color;
+        for (let p = start; p < end; p++) {
+          if (hasDrills && !drills.has(p)) continue;
+          const sx = (coords[p * 3] - view.cx) * view.s + innerWidth / 2 + view.ox;
+          const sy = innerHeight / 2 - (coords[p * 3 + 1] - view.cy) * view.s + view.oy;
+          ctx.beginPath();
+          ctx.arc(sx, sy, st.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (!showLabels) continue;
+      for (let p = start; p < end; p++) {
+        if (hasDrills && !drills.has(p)) continue;
+        const sx = (coords[p * 3] - view.cx) * view.s + innerWidth / 2 + view.ox;
+        const sy = innerHeight / 2 - (coords[p * 3 + 1] - view.cy) * view.s + view.oy;
+        const d = dMap.get(p) || EMPTY_D;
+        const { fields, round } = labelsForFlat(id, d);
+        if (fields.length) {
+          ctx.font = `12px ${FONT}`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = st.color;
+          const t1 = fieldValueFlat(d, coords[p * 3 + 2], fields[0], round);
+          if (t1) ctx.fillText(t1, sx + st.size + 3, sy - 4);
+          if (fields.length > 1) {
+            const t2 = fieldValueFlat(d, coords[p * 3 + 2], fields[1], round);
+            if (t2) ctx.fillText(t2, sx + st.size + 3, sy + 12);
+          }
+        }
+      }
+    }
+
+    // Pass 2: подсветка.
+    if (highlighted && highlighted._layerId === L.id) drawFlatHighlight(L);
+  }
+
   function drawLayer(L, vb, skipVectors) {
+    if (L.flat) { drawFlatLayer(L, vb, skipVectors); return; }
     const { pts, groups } = L;
+    // При мелком масштабе подписи накладываются — не тратим время на текст.
+    // В lite-режиме при отдалении (scale < 5 px/м) текст не рисуем вовсе:
+    // это самый дорогой этап (fillText/strokeText). Приблизились — подписи вернутся.
+    const showLabels = !labelsTooDense(L) && !(liteNow() && view.s < LITE_LABEL_MIN_SCALE);
+
+    // Быстрый выход: векторы рисует WebGL, подписей нет — остаётся только подсветка.
+    // Это убирает холостой обход десятков тысяч групп на завершении жеста.
+    if (skipVectors && !showLabels) {
+      if (highlighted) drawHighlight(L, pts, groups);
+      return;
+    }
+
     // В lite-режиме лениво готовим упрощённую геометрию линий (только для экрана).
     if (liteNow()) ensureLiteGeometry(L);
     const visibleGroups = groups.filter(g => !isStreamHidden(g, L));
@@ -488,10 +789,6 @@ export function createRender2d({
       return st;
     };
     const hasLine = visibleGroups.some(g => stOf(g).kind === 'line');
-    // При мелком масштабе подписи накладываются — не тратим время на текст.
-    // В lite-режиме при отдалении (scale < 5 px/м) текст не рисуем вовсе:
-    // это самый дорогой этап (fillText/strokeText). Приблизились — подписи вернутся.
-    const showLabels = !labelsTooDense(L) && !(liteNow() && view.s < LITE_LABEL_MIN_SCALE);
 
     // Pass 0: линии — батчинг по (цвет, толщина): один путь и один stroke на группу стилей.
     // При активном WebGL-слое линии рисует он — здесь пропускаем.
@@ -628,30 +925,7 @@ export function createRender2d({
       }
     }
     // Pass 2: подсветка выбранной точки
-    if (highlighted && pts.includes(highlighted)) {
-      const hi = pts.indexOf(highlighted);
-      let hidden = false;
-      for (const g of groups) {
-        if (!g.idx.includes(hi)) continue;
-        if (isStreamHidden(g, L)) hidden = true;
-        else {
-          const isDrillGroup = g.idx.some(idx => pts[idx].drill);
-          if (isDrillGroup && !highlighted.drill) hidden = true;
-        }
-        break;
-      }
-
-      if (!hidden) {
-        const st = STYLES[highlighted.id] || (highlighted.id === 'txt' ? TXT_STYLE : DEFAULT_STYLE);
-        const baseR = st.kind === 'points' ? st.size : 3;
-        const [sx, sy] = toScreen(highlighted);
-        ctx.strokeStyle = themeNow() === 'dark' ? HL_COLOR_DARK : HL_COLOR_LIGHT;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(sx, sy, baseR + HL_EXTRA, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
+    drawHighlight(L, pts, groups);
   }
 
   function drawArrowAt(tipSx, tipSy, dirRad) {
@@ -907,11 +1181,18 @@ export function createRender2d({
 
     // Видимая область считается один раз на кадр; слои вне экрана пропускаются.
     const vb = viewBounds();
+    // Есть ли что рисовать на верхнем 2D-канвасе: PDF, подсветка, измерение,
+    // линия разреза или подписи хотя бы одного видимого слоя.
+    let hasOverlay = pdfs.length > 0 || !!highlighted || (measureActive && !!measureP1) || !!secP1;
     for (const L of dataLayers()) {
       const b = ensureLayerBbox(L);
       if (!bboxIntersects(b, vb)) continue;
+      if (!hasOverlay && !labelsTooDense(L) && !(lite && view.s < LITE_LABEL_MIN_SCALE)) {
+        hasOverlay = true;
+      }
       drawLayer(L, vb, useWebgl);
     }
+    overlayHasContent = hasOverlay;
 
     drawMeasure();
     drawSectionLine();
@@ -942,6 +1223,35 @@ export function createRender2d({
       // Слой целиком вне квадрата поиска — пропускаем без перебора точек.
       if (!bboxIntersects(ensureLayerBbox(L), box)) continue;
 
+      // ── Плоский .str: отсечение по bbox стрингов, затем скалярно по coords ──
+      if (L.flat) {
+        const coords = L.coords;
+        const gb = L.groupBboxes;
+        const off = L.groupOffsets;
+        const ids = L.groupIds;
+        const drills = L.drills;
+        const drillFlags = buildGroupDrillFlags(L);
+        let bestIdx = -1;
+        for (let g = 0; g < L.groupCount; g++) {
+          if (!bboxIntersectsFlat(gb, g, box)) continue;
+          if (isStreamHidden({ id: ids[g] }, L)) continue;
+          const start = off[g], end = off[g + 1];
+          const hasDrills = drillFlags[g] === 1;
+          for (let p = start; p < end; p++) {
+            if (hasDrills && !drills.has(p)) continue;
+            const px = coords[p * 3], py = coords[p * 3 + 1];
+            if (px < box.minX || px > box.maxX || py < box.minY || py > box.maxY) continue;
+            const dx = px - w.x, dy = py - w.y;
+            const dSq = dx * dx + dy * dy;
+            if (dSq < bestDistSq) { bestDistSq = dSq; bestIdx = p; }
+          }
+        }
+        // Объект точки создаём один раз — только для найденной.
+        if (bestIdx >= 0) best = getStrPoint(L, bestIdx);
+        continue;
+      }
+
+      // ── .txt (объектный формат) ──
       for (const g of L.groups) {
         if (isStreamHidden(g, L)) continue;
         if (!bboxIntersects(g.bbox, box)) continue;
@@ -968,7 +1278,13 @@ export function createRender2d({
   function pick(cx, cy) {
     const p = pickPoint(cx, cy);
     if (!p) return;
-    highlighted = (highlighted === p) ? null : p;
+    // Снятие выделения при повторном тапе: для плоских точек сравниваем
+    // (layerId, ptIdx), для .txt — по ссылке на объект.
+    const same = highlighted && (
+      (p._layerId !== undefined && highlighted._layerId === p._layerId && highlighted._ptIdx === p._ptIdx) ||
+      (p._layerId === undefined && highlighted === p)
+    );
+    highlighted = same ? null : p;
     render();
 
     const base = `X ${p.x.toFixed(3)} · Y ${p.y.toFixed(3)} · Z ${p.z.toFixed(3)}`;

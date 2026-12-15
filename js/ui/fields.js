@@ -23,7 +23,11 @@ export function createFieldsModal({ onApply }) {
     const ids = new Set();
     for (const L of state.layers) {
       if (!L.visible || (L.kind !== 'str' && L.kind !== 'txt')) continue;
-      for (const g of L.groups) ids.add(g.id);
+      if (L.flat) {
+        for (let g = 0; g < L.groupCount; g++) ids.add(L.groupIds[g]);
+      } else {
+        for (const g of L.groups) ids.add(g.id);
+      }
     }
     return [...ids].sort((a, b) => {
       const an = typeof a === 'number' ? a : 9999;
@@ -37,6 +41,28 @@ export function createFieldsModal({ onApply }) {
     let hasZ = false;
     for (const L of state.layers) {
       if (!L.visible || (L.kind !== 'str' && L.kind !== 'txt')) continue;
+      // Плоский .str: Z по coords, D-поля по разреженной dMap.
+      if (L.flat) {
+        if (!hasZ) {
+          for (let g = 0; g < L.groupCount; g++) {
+            if (!ids.has(L.groupIds[g])) continue;
+            const start = L.groupOffsets[g], end = L.groupOffsets[g + 1];
+            for (let pi = start; pi < end; pi++) {
+              const z = L.coords[pi * 3 + 2];
+              if (z != null && Number.isFinite(+z)) { hasZ = true; break; }
+            }
+            if (hasZ) break;
+          }
+        }
+        for (const [pi, d] of L.dMap) {
+          if (!ids.has(L.ptIds[pi])) continue;
+          for (let k = 0; k < d.length; k++) {
+            const v = d[k];
+            if (v != null && v !== '') dNums.add(k + 1);
+          }
+        }
+        continue;
+      }
       for (const g of L.groups) {
         if (!ids.has(g.id)) continue;
         for (const i of g.idx) {

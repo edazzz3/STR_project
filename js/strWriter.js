@@ -1,4 +1,5 @@
 // Формирование .str-файла по результатам промера БВР.
+import { getStrPoint } from './parsers/strParser.js';
 
 /** Знак угла из оригинала: -1 если D10 < 0, иначе +1. По умолчанию -1 (вниз). */
 function originalAngleSign(p) {
@@ -78,6 +79,74 @@ export function buildStrContent({ layer, data }) {
     if (hasAnyValues(values)) surveyedIds.add(String(key));
   }
 
+  // ── Плоский .str: группы по индексам, устье/забой из drills ──
+  if (layer.flat) {
+    const byId = new Map();
+    for (let g = 0; g < layer.groupCount; g++) {
+      const sid = String(layer.groupIds[g]);
+      if (!surveyedIds.has(sid)) continue;
+      if (!byId.has(sid)) byId.set(sid, { id: layer.groupIds[g], groups: [] });
+      byId.get(sid).groups.push(g);
+    }
+
+    for (const { id, groups } of byId.values()) {
+      const values = data[String(id)] || data[id] || {};
+      let wellIdx = 0;
+
+      for (const g of groups) {
+        // Устье (первая точка со стволом) и забой (первая точка без ствола после устья).
+        let head = null, tail = null;
+        const start = layer.groupOffsets[g], end = layer.groupOffsets[g + 1];
+        for (let pi = start; pi < end; pi++) {
+          if (layer.drills.has(pi) && !head) head = getStrPoint(layer, pi);
+          else if (!layer.drills.has(pi) && head && !tail) tail = getStrPoint(layer, pi);
+        }
+        if (!head) continue;
+
+        const key = wellKey(head, wellIdx);
+        wellIdx++;
+
+        const cfg = values[key] || {};
+        if (cfg.depth === 'завал' || cfg.depth === 'не отбур') continue;
+
+        const d = [...head.d];
+
+        // D4 — глубина
+        d[3] = cfg.depth ? fmtDepth(cfg.depth) : fmtDepth(d[3]);
+
+        // D10 — угол (знак как в оригинале)
+        const sign = originalAngleSign(head);
+        d[9] = cfg.angle ? fmtAngle(cfg.angle, sign) : fmtAngle(d[9], sign);
+
+        out.push(`${id}, ${fmtCoord(head.y)}, ${fmtCoord(head.x)}, ${fmtCoord(head.z)}, ${d.join(',')}`);
+
+        // Забой — пересчёт
+        const az = parseFloat(String(d[8]).replace(',', '.'));
+        const dipNum = parseFloat(String(d[9]).replace(',', '.'));
+        const depthNum = parseFloat(String(d[3]).replace(',', '.'));
+        let stemEnd = null;
+
+        if (Number.isFinite(az) && Number.isFinite(dipNum) && Number.isFinite(depthNum)) {
+          stemEnd = computeStemEnd({
+            x0: head.x, y0: head.y, z0: head.z,
+            az, dip: dipNum, depth: depthNum,
+          });
+        } else if (tail) {
+          stemEnd = { x: tail.x, y: tail.y, z: tail.z };
+        }
+
+        if (stemEnd) {
+          out.push(`${id}, ${fmtCoord(stemEnd.y)}, ${fmtCoord(stemEnd.x)}, ${fmtCoord(stemEnd.z)}, `);
+        }
+
+        out.push('0, 0.000, 0.000, 0.000,');
+      }
+    }
+
+    return out.join('\r\n');
+  }
+
+  // ── .txt / объектный формат ──
   // Группируем группы по ID в порядке файла
   const byId = new Map();
   for (const g of layer.groups) {

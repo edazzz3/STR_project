@@ -48,6 +48,18 @@ function signatureOf(L) {
 /** Сериализует тяжёлые данные слоя для записи в layerData. */
 async function serializeLayerData(L) {
   if (L.kind === 'str') {
+    // Плоский .str: TypedArray и Map сохраняются напрямую (structured clone IDB).
+    if (L.flat) {
+      return {
+        id: L.id, kind: 'str', name: L.name, flat: true,
+        ptCount: L.ptCount, coords: L.coords, ptIds: L.ptIds,
+        records: L.records, recordCount: L.recordCount,
+        groupCount: L.groupCount, groupIds: L.groupIds, groupOffsets: L.groupOffsets,
+        groupBboxes: L.groupBboxes, groupTexts: L.groupTexts,
+        dMap: L.dMap, drills: L.drills, header: L.header || '', bbox: L.bbox || null,
+        liteIndices: L.liteIndices || null, liteOffsets: L.liteOffsets || null,
+      };
+    }
     return {
       id: L.id, kind: 'str', name: L.name,
       pts: L.pts, groups: L.groups,
@@ -229,6 +241,9 @@ export async function loadSession() {
   for (const meta of sessionRec.layers) {
     const data = byId.get(meta.id);
     if (!data) continue;
+
+    // Старая не-плоская запись .str (без flat:true) несовместима — пропускаем.
+    if (data.kind === 'str' && !data.flat) continue;
 
     const L = { ...data };
     L.visible = !!meta.visible;

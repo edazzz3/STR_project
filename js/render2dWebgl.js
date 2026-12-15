@@ -1,3 +1,5 @@
+import { buildGroupDrillFlags } from '../parsers/strParser.js';
+
 // WebGL1-рендер векторного слоя 2D-карты: линии .str/.txt, стволы скважин и точки.
 // Рисует на отдельном канвасе ПОД основным 2D-канвасом. Canvas 2D остаётся для
 // подписей, подсветки и измерений. Без внешних библиотек.
@@ -58,7 +60,7 @@ void main() {
   gl_FragColor = vec4(v_color, 1.0);
 }`;
 
-/** Разбирает цвет CSS (#rgb, #rrggbb, rgb(), rgba()) в нормализованный [r,g,b]. */
+/** Разбирает цвет CSS (#rgb, #rrggbb, rgb(), rgba()) в целые [r,g,b] (0..255). */
 function parseColor(c) {
   if (!c) return [0, 0, 0];
   if (c[0] === '#') {
@@ -66,12 +68,12 @@ function parseColor(c) {
     if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
     const n = parseInt(hex, 16);
     if (!Number.isFinite(n)) return [0, 0, 0];
-    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
   const m = /rgba?\(([^)]+)\)/.exec(c);
   if (m) {
     const p = m[1].split(',').map(s => parseFloat(s));
-    return [(p[0] || 0) / 255, (p[1] || 0) / 255, (p[2] || 0) / 255];
+    return [Math.round(p[0] || 0), Math.round(p[1] || 0), Math.round(p[2] || 0)];
   }
   return [0, 0, 0];
 }
@@ -81,12 +83,12 @@ function parseColor(c) {
  * @param {HTMLCanvasElement} canvas отдельный канвас под 2D-слоем
  * @returns {null | {updateBuffers: Function, render: Function}}
  */
-export function createRender2dWebgl(canvas) {
+export function createRender2dWebgl(canvas, opts = {}) {
   if (!canvas) return null;
   let gl = null;
   try {
     gl = canvas.getContext('webgl', {
-      antialias: true,
+      antialias: opts.antialias !== undefined ? !!opts.antialias : true,
       alpha: false,
       preserveDrawingBuffer: false,
     });
@@ -175,7 +177,9 @@ export function createRender2dWebgl(canvas) {
     for (const L of layers) {
       if (!L || !L.visible) continue;
       if (L.kind !== 'str' && L.kind !== 'txt') continue;
-      if (L.pts && L.pts.length) { ox = L.pts[0].x; oy = L.pts[0].y; break; }
+      if (L.flat) {
+        if (L.ptCount > 0) { ox = L.coords[0]; oy = L.coords[1]; break; }
+      } else if (L.pts && L.pts.length) { ox = L.pts[0].x; oy = L.pts[0].y; break; }
     }
     originX = ox == null ? 0 : ox;
     originY = oy == null ? 0 : oy;
@@ -183,6 +187,78 @@ export function createRender2dWebgl(canvas) {
     for (const L of layers) {
       if (!L || !L.visible) continue;
       if (L.kind !== 'str' && L.kind !== 'txt') continue;
+
+      // ── Плоский .str ──
+      if (L.flat) {
+        const coords = L.coords;
+        const groupCount = L.groupCount;
+        const groupIds = L.groupIds;
+        const groupOffsets = L.groupOffsets;
+        const drills = L.drills;
+        const drillFlags = buildGroupDrillFlags(L);
+
+        // Стволы скважин — отдельным проходом по Map (не сканируем все точки).
+        if (drills && drills.size > 0) {
+          for (const [pi, drill] of drills) {
+            const id = L.ptIds[pi];
+            if (isStreamHidden && isStreamHidden({ id }, L)) continue;
+            const st = getStyle ? getStyle({ id }) : null;
+            if (!st) continue;
+            const col = parseColor(st.color);
+            const e = drill.end;
+            linePos.push(
+              coords[pi * 3] - originX, coords[pi * 3 + 1] - originY,
+              e.x - originX, e.y - originY,
+            );
+            lineCol.push(col[0], col[1], col[2], col[0], col[1], col[2]);
+          }
+        }
+
+        for (let g = 0; g < groupCount; g++) {
+          const id = groupIds[g];
+          if (isStreamHidden && isStreamHidden({ id }, L)) continue;
+          const st = getStyle ? getStyle({ id }) : null;
+          if (!st) continue;
+          const col = parseColor(st.color);
+          const start = groupOffsets[g], end = groupOffsets[g + 1];
+
+          if (st.kind === 'line') {
+            const useLite = liteMode && L.liteOffsets && L.liteOffsets[g + 1] > L.liteOffsets[g];
+            if (useLite) {
+              const li = L.liteIndices, lo = L.liteOffsets;
+              for (let k = lo[g] + 1; k < lo[g + 1]; k++) {
+                const a = li[k - 1], b = li[k];
+                linePos.push(
+                  coords[a * 3] - originX, coords[a * 3 + 1] - originY,
+                  coords[b * 3] - originX, coords[b * 3 + 1] - originY,
+                );
+                lineCol.push(col[0], col[1], col[2], col[0], col[1], col[2]);
+              }
+            } else {
+              for (let p = start + 1; p < end; p++) {
+                const a = p - 1, b = p;
+                linePos.push(
+                  coords[a * 3] - originX, coords[a * 3 + 1] - originY,
+                  coords[b * 3] - originX, coords[b * 3 + 1] - originY,
+                );
+                lineCol.push(col[0], col[1], col[2], col[0], col[1], col[2]);
+              }
+            }
+          } else if (st.kind === 'points') {
+            const size = (st.size || 1) * 2.0 * dpr;
+            const hasDrills = drillFlags[g] === 1;
+            for (let p = start; p < end; p++) {
+              if (hasDrills && !drills.has(p)) continue;
+              pointPos.push(coords[p * 3] - originX, coords[p * 3 + 1] - originY);
+              pointCol.push(col[0], col[1], col[2]);
+              pointSize.push(size);
+            }
+          }
+        }
+        continue;
+      }
+
+      // ── .txt (объектный формат) ──
       const pts = L.pts || [];
       const groups = L.groups || [];
       for (const g of groups) {
@@ -233,11 +309,12 @@ export function createRender2dWebgl(canvas) {
     }
 
     linePosBuf = upload(linePosBuf, new Float32Array(linePos));
-    lineColBuf = upload(lineColBuf, new Float32Array(lineCol));
+    // Цвета — Uint8Array (0..255): в 3 раза меньше памяти и трафика на GPU.
+    lineColBuf = upload(lineColBuf, new Uint8Array(lineCol));
     lineCount = linePos.length / 2;
 
     pointPosBuf = upload(pointPosBuf, new Float32Array(pointPos));
-    pointColBuf = upload(pointColBuf, new Float32Array(pointCol));
+    pointColBuf = upload(pointColBuf, new Uint8Array(pointCol));
     pointSizeBuf = upload(pointSizeBuf, new Float32Array(pointSize));
     pointCount = pointPos.length / 2;
 
@@ -249,7 +326,7 @@ export function createRender2dWebgl(canvas) {
   function render(view, width, height, dpr, bgHex) {
     gl.viewport(0, 0, canvas.width, canvas.height);
     const bg = parseColor(bgHex || '#f4f6f8');
-    gl.clearColor(bg[0], bg[1], bg[2], 1);
+    gl.clearColor(bg[0] / 255, bg[1] / 255, bg[2] / 255, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     // Смещение опорной точки относительно центра камеры (в float64 на CPU).
@@ -269,7 +346,7 @@ export function createRender2dWebgl(canvas) {
 
       gl.bindBuffer(gl.ARRAY_BUFFER, lineColBuf);
       gl.enableVertexAttribArray(lineLoc.color);
-      gl.vertexAttribPointer(lineLoc.color, 3, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribPointer(lineLoc.color, 3, gl.UNSIGNED_BYTE, true, 0, 0);
 
       gl.drawArrays(gl.LINES, 0, lineCount);
     }
@@ -287,7 +364,7 @@ export function createRender2dWebgl(canvas) {
 
       gl.bindBuffer(gl.ARRAY_BUFFER, pointColBuf);
       gl.enableVertexAttribArray(pointLoc.color);
-      gl.vertexAttribPointer(pointLoc.color, 3, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribPointer(pointLoc.color, 3, gl.UNSIGNED_BYTE, true, 0, 0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, pointSizeBuf);
       gl.enableVertexAttribArray(pointLoc.size);
