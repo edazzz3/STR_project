@@ -240,6 +240,9 @@ export function createRender2dWebgl(canvas) {
     pointColBuf = upload(pointColBuf, new Float32Array(pointCol));
     pointSizeBuf = upload(pointSizeBuf, new Float32Array(pointSize));
     pointCount = pointPos.length / 2;
+
+    // Число вершин — для диагностической панели (perfDiag).
+    return { lineVerts: lineCount, pointVerts: pointCount };
   }
 
   /** Рисует кадр: очистка фона + линии + точки. */

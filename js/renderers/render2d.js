@@ -4,6 +4,7 @@ import { STYLES, DEFAULT_STYLE, ensureLiteGeometry } from '../parsers/strParser.
 import { worldToPdf } from '../parsers/pdfOverlay.js';
 import { createInput } from './input.js';
 import { createRender2dWebgl } from '../render2dWebgl.js';
+import { setPerfWebglBuf, setPerfGesture } from '../perfDiag.js';
 
 const FONT = '"Times New Roman", Times, serif';
 const TXT_STYLE = { kind: 'points', color: '#d02020', size: 3 };
@@ -129,6 +130,13 @@ export function createRender2d({
   // Флаг отложенного кадра WebGL: не рисуем чаще одного раза за кадр.
   let webglFramePending = false;
 
+  // Замеры жеста для диагностической панели (perfDiag).
+  let gestureFrames = [];   // интервалы dt между кадрами WebGL (без первого кадра)
+  let gestureWglSum = 0;    // суммарное время webgl.render() за жест
+  let gestureWglCount = 0;  // число замеренных кадров WebGL
+  let prevFrameTime = 0;    // время предыдущего кадра WebGL
+  let lastRenderNowMs = 0;  // длительность последнего renderNow()
+
   // Текущий предел DPR: в lite-режиме — 1, иначе MAX_DPR.
   const maxDpr = () => (liteNow() ? LITE_DPR : MAX_DPR);
 
@@ -164,7 +172,14 @@ export function createRender2d({
   let pendingInfo = null;
   // Начало жеста: помечаем, что идёт движение (для отложенного обновления статуса).
   function beginGesture() {
-    if (!gestureActive) gestureActive = true;
+    if (!gestureActive) {
+      gestureActive = true;
+      // Новый жест — сбрасываем накопленные замеры кадров.
+      gestureFrames = [];
+      gestureWglSum = 0;
+      gestureWglCount = 0;
+      prevFrameTime = 0;
+    }
   }
   function info(msg) {
     if (liteNow() && gestureActive) { pendingInfo = msg; return; }
@@ -416,6 +431,7 @@ export function createRender2d({
   /** Сбрасывает CSS-transform и делает одну чёткую перерисовку (если она нужна). */
   function commitTransform() {
     if (!baseCam) return;
+    const tCommit0 = performance.now();
     const needDraw = transformed;
     baseCam = null;
     transformed = false;
@@ -426,6 +442,25 @@ export function createRender2d({
     // Жест завершён — можно обновить отложенные текстовые данные.
     gestureActive = false;
     flushInfo();
+
+    // Замер завершения жеста: JS-время renderNow() и реальный кадр через rAF.
+    // render() планирует renderNow() в rAF, зарегистрированном раньше нашего,
+    // поэтому к моменту этого колбэка lastRenderNowMs уже актуален.
+    requestAnimationFrame(() => {
+      const endRafMs = performance.now() - tCommit0;
+      const endJsMs = lastRenderNowMs;
+      // fps/avg/max по интервалам кадров WebGL за жест.
+      const frames = gestureFrames;
+      let avgMs = 0, maxMs = 0, fps = 0;
+      if (frames.length) {
+        let sum = 0;
+        for (const dt of frames) { sum += dt; if (dt > maxMs) maxMs = dt; }
+        avgMs = sum / frames.length;
+        fps = avgMs > 0 ? Math.round(1000 / avgMs) : 0;
+      }
+      const wglMs = gestureWglCount ? gestureWglSum / gestureWglCount : 0;
+      setPerfGesture({ fps, avgMs, maxMs, wglMs, endJsMs, endRafMs });
+    });
   }
 
   function drawPdfLayer(L) {
@@ -788,8 +823,15 @@ export function createRender2d({
       if (!enabled) return;
       // Подложка могла появиться между планированием и кадром — тогда пропускаем.
       if (pdfLayers().length > 0) return;
+      // Замер интервала между кадрами жеста (первый кадр только задаёт отсчёт).
+      const now = performance.now();
+      if (prevFrameTime) gestureFrames.push(now - prevFrameTime);
+      prevFrameTime = now;
       const bgHex = themeNow() === 'dark' ? '#0f172a' : '#f4f6f8';
+      const tWgl0 = performance.now();
       webgl.render(view, innerWidth, innerHeight, dpr, bgHex);
+      gestureWglSum += performance.now() - tWgl0;
+      gestureWglCount++;
     });
   }
 
@@ -809,6 +851,7 @@ export function createRender2d({
 
   function renderNow() {
     if (!enabled) return;
+    const tRender0 = performance.now();
     const lite = liteNow();
 
     // DPR мог измениться при переключении lite-режима — синхронизируем буфер.
@@ -848,12 +891,15 @@ export function createRender2d({
       const key = webglDataKey();
       if (key !== webglKey) {
         if (lite) for (const L of dataLayers()) ensureLiteGeometry(L);
-        webgl.updateBuffers(dataLayers(), {
+        const tWglUp0 = performance.now();
+        const stats = webgl.updateBuffers(dataLayers(), {
           getStyle: styleFor,
           isStreamHidden,
           liteMode: lite,
           dpr,
         });
+        // Время сборки буферов и число вершин — для диагностической панели.
+        setPerfWebglBuf(performance.now() - tWglUp0, stats.lineVerts, stats.pointVerts);
         webglKey = key;
       }
       webgl.render(view, innerWidth, innerHeight, dpr, bgHex);
@@ -869,6 +915,9 @@ export function createRender2d({
 
     drawMeasure();
     drawSectionLine();
+
+    // Длительность полной перерисовки — используется замером завершения жеста.
+    lastRenderNowMs = performance.now() - tRender0;
   }
 
   /**

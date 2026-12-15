@@ -15,23 +15,36 @@ function decodeBuffer(buf) {
 self.onmessage = ({ data }) => {
   const { id, kind, buffer, swap, liteMode } = data || {};
   try {
+    // Замеры этапов для диагностической панели (perfDiag).
+    const tDecode0 = performance.now();
     const text = decodeBuffer(buffer);
+    const tDecode = performance.now() - tDecode0;
 
     if (kind === 'str') {
+      const tParse0 = performance.now();
       const result = parseStr(text, !!swap);
+      const tParse = performance.now() - tParse0;
       // Упрощённую геометрию для lite-режима тоже считаем в фоне.
-      if (liteMode) ensureLiteGeometry(result);
-      self.postMessage({ id, ok: true, result });
+      let tLite = 0;
+      if (liteMode) {
+        const tLite0 = performance.now();
+        ensureLiteGeometry(result);
+        tLite = performance.now() - tLite0;
+      }
+      self.postMessage({ id, ok: true, result, timing: { tDecode, tParse, tLite } });
       return;
     }
 
     if (kind === 'dtm') {
+      const tParse0 = performance.now();
       const result = parseDtm(text, !!swap);
+      const tParse = performance.now() - tParse0;
+      const timing = { tDecode, tParse, tLite: 0 };
       // rawIndices передаём без копирования (Transferable).
       if (result.rawIndices && result.rawIndices.buffer) {
-        self.postMessage({ id, ok: true, result }, [result.rawIndices.buffer]);
+        self.postMessage({ id, ok: true, result, timing }, [result.rawIndices.buffer]);
       } else {
-        self.postMessage({ id, ok: true, result });
+        self.postMessage({ id, ok: true, result, timing });
       }
       return;
     }
