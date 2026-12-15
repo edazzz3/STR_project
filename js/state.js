@@ -13,7 +13,12 @@
 //       groupOffsets: Uint32Array(groupCount+1),    // [start .. end) точек стринга
 //       groupBboxes: Float64Array(groupCount*4),    // [minX,maxX,minY,maxY]
 //       groupTexts: Array<{gIdx,text,x,y}>,         // подписи centerD
-//       dMap: Map<number,string[]>,                 // D-поля только непустых точек
+//       flatVersion: 2,                             // формат плоского словаря D-полей
+//       ptDIdx: Uint32Array(ptCount),               // 0 — нет D-полей, 1..dCount — индекс словаря
+//       dBlob: Uint8Array,                          // склеенные UTF-8 байты наборов через '\x1f'
+//       dBlobOffsets: Uint32Array(dCount+1),        // байтовые границы: [did-1 .. did)
+//       dCount,                                     // число уникальных наборов D-полей
+//       streamDCols: { [streamId]: number[] },      // 1-based номера непустых D-полей стринга
 //       drills: Map<number,{az,dip,depth,actual,end}>,
 //       header, bbox,
 //       liteIndices: Uint32Array|null, liteOffsets: Uint32Array|null }

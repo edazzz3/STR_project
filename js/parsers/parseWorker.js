@@ -31,6 +31,8 @@ self.onmessage = ({ data }) => {
       const transfer = [
         result.coords.buffer, result.ptIds.buffer, result.records.buffer,
         result.groupIds.buffer, result.groupOffsets.buffer, result.groupBboxes.buffer,
+        // Плоский словарь D-полей (flatVersion: 2).
+        result.ptDIdx.buffer, result.dBlob.buffer, result.dBlobOffsets.buffer,
       ];
       if (result.liteIndices) transfer.push(result.liteIndices.buffer);
       if (result.liteOffsets) transfer.push(result.liteOffsets.buffer);

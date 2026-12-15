@@ -56,7 +56,11 @@ async function serializeLayerData(L) {
         records: L.records, recordCount: L.recordCount,
         groupCount: L.groupCount, groupIds: L.groupIds, groupOffsets: L.groupOffsets,
         groupBboxes: L.groupBboxes, groupTexts: L.groupTexts,
-        dMap: L.dMap, drills: L.drills, header: L.header || '', bbox: L.bbox || null,
+        // Плоский словарь D-полей (flatVersion: 2). _dCache не сохраняем.
+        flatVersion: L.flatVersion,
+        ptDIdx: L.ptDIdx, dBlob: L.dBlob, dBlobOffsets: L.dBlobOffsets,
+        dCount: L.dCount, streamDCols: L.streamDCols,
+        drills: L.drills, header: L.header || '', bbox: L.bbox || null,
         liteIndices: L.liteIndices || null, liteOffsets: L.liteOffsets || null,
       };
     }
@@ -242,8 +246,9 @@ export async function loadSession() {
     const data = byId.get(meta.id);
     if (!data) continue;
 
-    // Старая не-плоская запись .str (без flat:true) несовместима — пропускаем.
-    if (data.kind === 'str' && !data.flat) continue;
+    // Старая не-плоская запись .str (без flat:true) или устаревший формат
+    // D-полей (flatVersion !== 2) несовместимы — пропускаем.
+    if (data.kind === 'str' && (!data.flat || data.flatVersion !== 2)) continue;
 
     const L = { ...data };
     L.visible = !!meta.visible;

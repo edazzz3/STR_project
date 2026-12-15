@@ -102,13 +102,15 @@ export async function readText(file) {
   catch { return new TextDecoder('windows-1251').decode(buf); }
 }
 
-// ── Фоновый парсинг .str/.dtm в Web Worker с фолбэком на основной поток ──────
-// Воркер создаётся лениво при первом импорте .str/.dtm. Если module worker
-// не поддерживается (старый WebView) — разбор мягко выполняется на основном потоке.
-let worker = null;
+// ── Пул фоновых воркеров .str/.dtm (до 2 параллельно) с фолбэком ─────────────
+// Воркеры создаются лениво при первом импорте .str/.dtm. Если module worker
+// не поддерживается (старый WebView) или любой воркер падает на инициализации —
+// пул отключается, разбор мягко выполняется на основном потоке.
+const MAX_WORKERS = 2;
 let workerDisabled = false;
 let workerSeq = 0;
 const pending = new Map(); // id -> { resolve, reject }
+const pool = [];           // [{ w, busy }]
 
 /** Специальная ошибка «воркер недоступен» — повод для фолбэка на основной поток. */
 class WorkerFallbackError extends Error {}
@@ -118,27 +120,20 @@ function rejectAllPending(err) {
   pending.clear();
 }
 
-/** Отключает воркер и отклоняет все ожидающие промисы ошибкой фолбэка. */
+/** Отключает пул воркеров и отклоняет все ожидающие промисы ошибкой фолбэка. */
 function disableWorker(err) {
   workerDisabled = true;
-  if (worker) {
-    try { worker.terminate(); } catch { /* ignore */ }
-    worker = null;
+  for (const slot of pool) {
+    try { slot.w.terminate(); } catch { /* ignore */ }
   }
+  pool.length = 0;
   rejectAllPending(err || new WorkerFallbackError('worker disabled'));
 }
 
-/** Лениво создаёт воркер; возвращает null, если он недоступен. */
-function ensureWorker() {
-  if (workerDisabled) return null;
-  if (worker) return worker;
-  try {
-    worker = new Worker(new URL('../parsers/parseWorker.js', import.meta.url), { type: 'module' });
-  } catch {
-    disableWorker(new WorkerFallbackError('worker init failed'));
-    return null;
-  }
-  worker.onmessage = ({ data }) => {
+/** Создаёт воркер с общим обработчиком ответов. */
+function createWorker() {
+  const w = new Worker(new URL('../parsers/parseWorker.js', import.meta.url), { type: 'module' });
+  w.onmessage = ({ data }) => {
     const p = pending.get(data.id);
     if (!p) return;
     pending.delete(data.id);
@@ -147,54 +142,105 @@ function ensureWorker() {
     else p.reject(new Error(data.error || 'Ошибка парсинга'));
   };
   // Ошибка загрузки/инициализации модуля воркера — переключаемся на основной поток.
-  worker.onerror = () => disableWorker(new WorkerFallbackError('worker error'));
-  return worker;
+  w.onerror = () => disableWorker(new WorkerFallbackError('worker error'));
+  return w;
+}
+
+/** Занимает свободный воркер (создаёт лениво, не больше MAX_WORKERS). */
+function acquireWorker() {
+  if (workerDisabled) return null;
+  for (const slot of pool) {
+    if (!slot.busy) { slot.busy = true; return slot; }
+  }
+  if (pool.length >= MAX_WORKERS) return null;
+  try {
+    const slot = { w: createWorker(), busy: true };
+    pool.push(slot);
+    return slot;
+  } catch {
+    disableWorker(new WorkerFallbackError('worker init failed'));
+    return null;
+  }
+}
+
+/** Освобождает воркер после завершения задачи. */
+function releaseWorker(slot) {
+  if (slot) slot.busy = false;
+}
+
+/** Декодирование буфера: UTF-8, при ошибке — Windows-1251. */
+function decodeBufferToText(buf) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch { return new TextDecoder('windows-1251').decode(buf); }
 }
 
 /**
  * Парсит .str/.dtm в воркере. При недоступности воркера (или ошибке его
  * инициализации/загрузки) мягко разбирает файл на основном потоке.
  * Ошибки самого парсера пробрасываются наверх без фолбэка.
- * Возвращает { result, mode, readMs, parseMs, liteMs, ipcMs } для диагностики.
+ * Возвращает { result, mode, parseMs, liteMs, ipcMs } для диагностики.
  */
-async function parseFileOffThread(kind, file, { swap = false, liteMode = false } = {}) {
-  const w = ensureWorker();
-  if (w) {
+async function parseBufferOffThread(kind, file, buffer, { swap = false, liteMode = false } = {}) {
+  const slot = acquireWorker();
+  if (slot) {
     try {
-      const tRead0 = performance.now();
-      const buffer = await file.arrayBuffer();
-      const readMs = performance.now() - tRead0;
       const id = ++workerSeq;
-      const tIpc0 = performance.now();
+      // tDispatch — непосредственно перед postMessage: ipcMs учитывает только
+      // накладные расходы пересылки, а не ожидание в очереди пула.
+      const tDispatch = performance.now();
       const data = await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         try {
-          w.postMessage({ id, kind, buffer, swap, liteMode }, [buffer]);
+          slot.w.postMessage({ id, kind, buffer, swap, liteMode }, [buffer]);
         } catch {
           pending.delete(id);
           reject(new WorkerFallbackError('postMessage failed'));
         }
       });
-      const ipcTotal = performance.now() - tIpc0;
+      const ipcTotal = performance.now() - tDispatch;
       const timing = data.timing || { tDecode: 0, tParse: 0, tLite: 0 };
       const parseMs = (timing.tDecode || 0) + (timing.tParse || 0);
       const liteMs = timing.tLite || 0;
       // Накладные расходы Structured Clone: ожидание минус полезная работа воркера.
       const ipcMs = Math.max(0, ipcTotal - parseMs - liteMs);
-      return { result: data.result, mode: 'worker', readMs, parseMs, liteMs, ipcMs };
+      releaseWorker(slot);
+      return { result: data.result, mode: 'worker', parseMs, liteMs, ipcMs };
     } catch (err) {
+      releaseWorker(slot);
       // Ошибка самого парсера — пробрасываем наверх.
       if (!(err instanceof WorkerFallbackError)) throw err;
       // Иначе — фолбэк на основной поток ниже.
     }
   }
-  const tRead0 = performance.now();
-  const text = await readText(file);
-  const readMs = performance.now() - tRead0;
+  // Буфер мог быть передан воркеру (detached) — при фолбэке перечитываем файл.
+  let buf = buffer;
+  if (!buf || buf.byteLength === 0) buf = await file.arrayBuffer();
+  const text = decodeBufferToText(buf);
   const tParse0 = performance.now();
   const result = kind === 'str' ? parseStr(text, !!swap) : parseDtm(text, !!swap);
   const parseMs = performance.now() - tParse0;
-  return { result, mode: 'main', readMs, parseMs, liteMs: 0, ipcMs: 0 };
+  return { result, mode: 'main', parseMs, liteMs: 0, ipcMs: 0 };
+}
+
+/**
+ * Пул с ограничением конкурентности: выполняет fn для задач, сохраняя порядок
+ * результатов. Не более `limit` задач одновременно.
+ */
+async function runPool(tasks, limit, fn) {
+  const results = new Array(tasks.length);
+  let next = 0;
+  async function runner() {
+    while (true) {
+      const i = next++;
+      if (i >= tasks.length) return;
+      results[i] = await fn(tasks[i], i);
+    }
+  }
+  const runners = [];
+  const n = Math.min(limit, tasks.length);
+  for (let k = 0; k < n; k++) runners.push(runner());
+  await Promise.all(runners);
+  return results;
 }
 
 /** Сводка по текущим слоям для статус-строки. */
@@ -228,19 +274,120 @@ export function createImportHandler({
     const perf = { readMs: 0, parseMs: 0, liteMs: 0, ipcMs: 0, matMs: 0 };
     let sawWorker = false;
     let measured = false;
-    // .str обрабатываем раньше .dtm, чтобы при одновременном выборе .dtm сразу нашёл пару.
-    const rank = e => (e === 'str' ? 0 : e === 'dtm' ? 2 : 1);
-    const files = [...fileList].sort((a, b) => {
-      const ea = (a.name.split('.').pop() || '').toLowerCase();
-      const eb = (b.name.split('.').pop() || '').toLowerCase();
-      return rank(ea) - rank(eb);
-    });
+    const files = [...fileList];
     if (!files.length) return;
     const swap = !!opts.swap;
     const drawLine = !!opts.drawLine;
     let lastErr = '';
 
+    // Разделяем файлы: .str/.dtm — в параллельный пул, остальные — последовательно.
+    const poolTasks = [];
+    const otherFiles = [];
     for (const f of files) {
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      if (ext === 'str' || ext === 'dtm') poolTasks.push({ kind: ext, file: f });
+      else otherFiles.push(f);
+    }
+
+    // ── 1. Параллельный разбор .str/.dtm (не более 2 одновременно) ──
+    const slots = Math.max(0, MAX_LAYERS - state.layers.length);
+    const tasksToRun = poolTasks.slice(0, slots);
+    if (poolTasks.length > slots) lastErr = `Достигнут лимит ${MAX_LAYERS} слоёв`;
+
+    const parsedResults = await runPool(tasksToRun, 2, async (task) => {
+      setInfo('Загрузка ' + task.file.name + '…');
+      try {
+        // arrayBuffer() — внутри слота пула: в ОЗУ не больше 2 сырых буферов.
+        const tRead0 = performance.now();
+        const buffer = await task.file.arrayBuffer();
+        const readMs = performance.now() - tRead0;
+        const parsed = await parseBufferOffThread(task.kind, task.file, buffer, {
+          swap: false,
+          liteMode: document.body.classList.contains('lite-mode'),
+        });
+        measured = true;
+        perf.readMs += readMs;
+        perf.parseMs += parsed.parseMs;
+        perf.liteMs += parsed.liteMs;
+        perf.ipcMs += parsed.ipcMs;
+        if (parsed.mode === 'worker') sawWorker = true;
+        return { task, result: parsed.result };
+      } catch (err) {
+        return { task, error: err };
+      }
+    });
+
+    // ── 2. Сначала все .str-слои, затем .dtm (чтобы парные .dtm нашли свой .str) ──
+    const strLayers = [];
+    const dtmLayers = [];
+    for (const r of parsedResults) {
+      if (!r) continue;
+      if (r.error) {
+        lastErr = `«${r.task.file.name}»: ${r.error.message}`;
+        continue;
+      }
+      const { task, result } = r;
+      if (task.kind === 'str') {
+        strLayers.push({
+          id: newLayerId(), kind: 'str', name: task.file.name,
+          visible: true, locked: false,
+          // Плоский формат на TypedArray (см. state.js).
+          flat: true,
+          ptCount: result.ptCount,
+          coords: result.coords,
+          ptIds: result.ptIds,
+          records: result.records,
+          recordCount: result.recordCount,
+          groupCount: result.groupCount,
+          groupIds: result.groupIds,
+          groupOffsets: result.groupOffsets,
+          groupBboxes: result.groupBboxes,
+          groupTexts: result.groupTexts,
+          // Плоский словарь D-полей (flatVersion: 2).
+          flatVersion: result.flatVersion,
+          ptDIdx: result.ptDIdx,
+          dBlob: result.dBlob,
+          dBlobOffsets: result.dBlobOffsets,
+          dCount: result.dCount,
+          streamDCols: result.streamDCols,
+          drills: result.drills,
+          header: result.header,
+          // bbox слоя и стрингов посчитан парсером — нужен 2D-рендеру для отсечения.
+          bbox: result.bbox,
+          liteIndices: result.liteIndices,
+          liteOffsets: result.liteOffsets,
+        });
+      } else {
+        dtmLayers.push({
+          id: newLayerId(), kind: 'dtm', name: task.file.name,
+          visible: true, locked: false,
+          resolved: false, waitingFor: baseName(result.strName),
+          // Плоские типизированные массивы: verts — [x0,y0,z0,...], indices — 0-based тройки.
+          verts: null, indices: null,
+          rawIndices: result.rawIndices, triCount: result.triCount,
+          boundary: result.boundary,
+          // Индивидуальные цвет и прозрачность поверхности этого .dtm.
+          color: nextDtmColor(),
+          opacity: DEFAULT_DTM_OPACITY,
+        });
+      }
+    }
+
+    for (const layer of strLayers) state.layers.push(layer);
+    for (const layer of dtmLayers) {
+      const target = state.layers.find(
+        L => L.kind === 'str' && baseName(L.name) === baseName(layer.waitingFor)
+      );
+      if (target) {
+        const tMat0 = performance.now();
+        materializeDtm(layer, target);
+        perf.matMs += performance.now() - tMat0;
+      }
+      state.layers.push(layer);
+    }
+
+    // ── 3. Остальные файлы (PDF/TXT) — последовательно ──
+    for (const f of otherFiles) {
       if (state.layers.length >= MAX_LAYERS) {
         lastErr = `Достигнут лимит ${MAX_LAYERS} слоёв`;
         break;
@@ -284,82 +431,6 @@ export function createImportHandler({
             // Освобождаем память pdf.js после рендера всех выбранных страниц.
             if (doc.destroy) doc.destroy();
           }
-        } else if (ext === 'str') {
-          setInfo('Загрузка ' + f.name + '…');
-          const parsed = await parseFileOffThread('str', f, {
-            swap: false,
-            liteMode: document.body.classList.contains('lite-mode'),
-          });
-          measured = true;
-          perf.readMs += parsed.readMs;
-          perf.parseMs += parsed.parseMs;
-          perf.liteMs += parsed.liteMs;
-          perf.ipcMs += parsed.ipcMs;
-          if (parsed.mode === 'worker') sawWorker = true;
-          const result = parsed.result;
-          const layer = {
-            id: newLayerId(), kind: 'str', name: f.name,
-            visible: true, locked: false,
-            // Плоский формат на TypedArray (см. state.js).
-            flat: true,
-            ptCount: result.ptCount,
-            coords: result.coords,
-            ptIds: result.ptIds,
-            records: result.records,
-            recordCount: result.recordCount,
-            groupCount: result.groupCount,
-            groupIds: result.groupIds,
-            groupOffsets: result.groupOffsets,
-            groupBboxes: result.groupBboxes,
-            groupTexts: result.groupTexts,
-            dMap: result.dMap,
-            drills: result.drills,
-            header: result.header,
-            // bbox слоя и стрингов посчитан парсером — нужен 2D-рендеру для отсечения.
-            bbox: result.bbox,
-            liteIndices: result.liteIndices,
-            liteOffsets: result.liteOffsets,
-          };
-          state.layers.push(layer);
-          // Резолвим ожидающие .dtm, которые ждали именно этот .str.
-          for (const L of state.layers) {
-            if (L.kind === 'dtm' && !L.resolved && L.waitingFor === baseName(f.name)) {
-              const tMat0 = performance.now();
-              materializeDtm(L, layer);
-              perf.matMs += performance.now() - tMat0;
-            }
-          }
-        } else if (ext === 'dtm') {
-          setInfo('Загрузка ' + f.name + '…');
-          const parsed = await parseFileOffThread('dtm', f, { swap: false });
-          measured = true;
-          perf.readMs += parsed.readMs;
-          perf.parseMs += parsed.parseMs;
-          perf.liteMs += parsed.liteMs;
-          perf.ipcMs += parsed.ipcMs;
-          if (parsed.mode === 'worker') sawWorker = true;
-          const result = parsed.result;
-          const layer = {
-            id: newLayerId(), kind: 'dtm', name: f.name,
-            visible: true, locked: false,
-            resolved: false, waitingFor: baseName(result.strName),
-            // Плоские типизированные массивы: verts — [x0,y0,z0,...], indices — 0-based тройки.
-            verts: null, indices: null,
-            rawIndices: result.rawIndices, triCount: result.triCount,
-            boundary: result.boundary,
-            // Индивидуальные цвет и прозрачность поверхности этого .dtm.
-            color: nextDtmColor(),
-            opacity: DEFAULT_DTM_OPACITY,
-          };
-          const target = state.layers.find(
-            L => L.kind === 'str' && baseName(L.name) === baseName(result.strName)
-          );
-          if (target) {
-            const tMat0 = performance.now();
-            materializeDtm(layer, target);
-            perf.matMs += performance.now() - tMat0;
-          }
-          state.layers.push(layer);
         } else if (ext === 'txt') {
           const text = await readText(f);
           const parsed = parseTxt(text, swap, drawLine);

@@ -1,6 +1,6 @@
 // 2D-рендер на canvas: слои PDF (снизу), затем STR и TXT (сверху). Камера, pick, измерения.
 // Жесты и зум — в ./input.js
-import { STYLES, DEFAULT_STYLE, ensureLiteGeometry, getStrPoint, buildGroupDrillFlags } from '../parsers/strParser.js';
+import { STYLES, DEFAULT_STYLE, ensureLiteGeometry, getStrPoint, getPointD, buildGroupDrillFlags } from '../parsers/strParser.js';
 import { worldToPdf } from '../parsers/pdfOverlay.js';
 import { createInput } from './input.js';
 import { createRender2dWebgl } from '../render2dWebgl.js';
@@ -38,9 +38,6 @@ const LITE_MIN_STR_PX = 5;
 // Один гигантский путь вызывает многосекундный зависон при растеризации
 // на мобильных GPU (PowerVR / Skia), поэтому батч режется на чанки.
 const STROKE_CHUNK = 500;
-// Общий пустой массив D-полей для плоских точек без данных.
-const EMPTY_D = [];
-
 const fmtZ = z => String(Number((+z).toFixed(3)));
 const fmtShort = v => {
   const n = +v;
@@ -127,8 +124,8 @@ export function createRender2d({
   const themeNow = () => (getTheme ? getTheme() : 'light');
   const hiddenNow = () => (getHiddenStreams ? getHiddenStreams() : null);
   const liteNow = () => (getLiteMode ? getLiteMode() : false);
-  // WebGL-слой создаётся после liteNow: в lite-режиме antialias отключаем (экономия GPU).
-  const webgl = createRender2dWebgl(webglCanvas, { antialias: !liteNow() });
+  // Сглаживание линий включено всегда (в т.ч. в lite-режиме) — качество важнее.
+  const webgl = createRender2dWebgl(webglCanvas, { antialias: true });
 
   // Защита от повторного рендера: несколько синхронных render() за один тик
   // схлопываются в один кадр через requestAnimationFrame.
@@ -595,7 +592,6 @@ export function createRender2d({
     const groupIds = L.groupIds;
     const groupOffsets = L.groupOffsets;
     const gb = L.groupBboxes;
-    const dMap = L.dMap;
     const drills = L.drills;
     const drillFlags = buildGroupDrillFlags(L);
 
@@ -742,7 +738,7 @@ export function createRender2d({
         if (hasDrills && !drills.has(p)) continue;
         const sx = (coords[p * 3] - view.cx) * view.s + innerWidth / 2 + view.ox;
         const sy = innerHeight / 2 - (coords[p * 3 + 1] - view.cy) * view.s + view.oy;
-        const d = dMap.get(p) || EMPTY_D;
+        const d = getPointD(L, p);
         const { fields, round } = labelsForFlat(id, d);
         if (fields.length) {
           ctx.font = `12px ${FONT}`;

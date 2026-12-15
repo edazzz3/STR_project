@@ -57,7 +57,9 @@ export const STR_FIELDS = {
 };
 
 // Общий пустой массив D-полей: не создаём новый на каждую точку рельефа.
-const EMPTY_D = [];
+const EMPTY_D = Object.freeze([]);
+// Общий декодер плоского словаря D-полей (не-fatal: байты уже нормализованы).
+const dDecoder = new TextDecoder('utf-8');
 
 // ── Хелперы ──
 const numField = v => {
@@ -450,8 +452,30 @@ export function parseStrBytes(u8, swap = false) {
   let recordCount = 0;
   let groupCount = 0;
   let curId = null;
-  const dMap = new Map();
   const drills = new Map();
+  // ── Плоский словарь уникальных наборов D-полей (flatVersion: 2) ──
+  let ptDIdx = new Uint32Array(4096);       // 0 — нет D-полей, 1..dCount — индекс словаря
+  let dBlob = new Uint8Array(4096);         // склеенные UTF-8 байты наборов через '\x1f'
+  let dBlobLen = 0;
+  let dBlobOffsets = new Uint32Array(1025); // байтовые границы: [did-1 .. did)
+  dBlobOffsets[0] = 0;
+  let dCount = 0;
+  const tailToId = new Map();               // key (поля через '\x1f') -> did
+  let didColBits = new Uint32Array(1025);   // битовая маска непустых колонок для did
+  const streamColBits = new Map();          // streamId -> битовая маска колонок
+  const dTailEncoder = new TextEncoder();
+  // Кэш декодированных наборов на время парсинга (для скважин и подписей).
+  const didCache = new Map();
+  const getD = did => {
+    let arr = didCache.get(did);
+    if (!arr) {
+      arr = dDecoder.decode(dBlob.subarray(dBlobOffsets[did - 1], dBlobOffsets[did])).split('\x1f');
+      didCache.set(did, arr);
+    }
+    return arr;
+  };
+  // 1-элементный кэш предыдущего непустого хвоста D-полей.
+  let prevStart = 0, prevLen = 0, prevDid = 0;
 
   while (pos < len) {
     const end = findLineEnd(u8, pos, len);
@@ -493,6 +517,7 @@ export function parseStrBytes(u8, swap = false) {
     // Запись точки в плоские буферы.
     if (ptCount * 3 + 3 > coords.length) coords = growF64(coords);
     if (ptCount >= ptIds.length) ptIds = growI32(ptIds);
+    if (ptCount >= ptDIdx.length) ptDIdx = growU32(ptDIdx);
     coords[ptCount * 3] = x;
     coords[ptCount * 3 + 1] = y;
     coords[ptCount * 3 + 2] = z;
@@ -513,13 +538,60 @@ export function parseStrBytes(u8, swap = false) {
       if (c !== 32 && c !== 9 && c !== 44) { hasContent = true; break; }
     }
     if (hasContent) {
-      const dArr = decodeSlice(u8, dPos, end).split(',').map(s => s.trim());
-      dMap.set(ptIdx, dArr);
-      const st = STYLES[id];
-      if (st && st.kind === 'points') {
-        const drill = computeDrill(dArr, x, y, z);
-        if (drill) drills.set(ptIdx, drill);
+      const tailLen = end - dPos;
+      let did = 0;
+      let dArr = null;
+      // Быстрый путь: хвост побайтно совпадает с предыдущим непустым —
+      // переиспользуем did без TextDecoder/split/TextEncoder.
+      if (prevDid && tailLen === prevLen) {
+        let same = true;
+        for (let k = 0; k < tailLen; k++) {
+          if (u8[dPos + k] !== u8[prevStart + k]) { same = false; break; }
+        }
+        if (same) did = prevDid;
       }
+      if (!did) {
+        dArr = decodeSlice(u8, dPos, end).split(',').map(s => s.trim());
+        let any = false;
+        for (let k = 0; k < dArr.length; k++) if (dArr[k] !== '') { any = true; break; }
+        if (any) {
+          const key = dArr.join('\x1f');
+          did = tailToId.get(key) || 0;
+          if (!did) {
+            did = ++dCount;
+            tailToId.set(key, did);
+            const bytes = dTailEncoder.encode(key);
+            if (dBlobLen + bytes.length > dBlob.length) {
+              let cap = dBlob.length;
+              while (cap < dBlobLen + bytes.length) cap *= 2;
+              const nb = new Uint8Array(cap);
+              nb.set(dBlob);
+              dBlob = nb;
+            }
+            dBlob.set(bytes, dBlobLen);
+            dBlobLen += bytes.length;
+            if (dCount >= dBlobOffsets.length) dBlobOffsets = growU32(dBlobOffsets);
+            dBlobOffsets[dCount] = dBlobLen;
+            let bits = 0;
+            for (let k = 0; k < dArr.length; k++) if (dArr[k] !== '') bits |= (1 << k);
+            if (dCount >= didColBits.length) didColBits = growU32(didColBits);
+            didColBits[dCount] = bits;
+          }
+        }
+      }
+      if (did) {
+        ptDIdx[ptIdx] = did;
+        // Битовая маска колонок текущего стринга — для streamDCols.
+        const bits = didColBits[did];
+        streamColBits.set(id, (streamColBits.get(id) || 0) | bits);
+        const st = STYLES[id];
+        if (st && st.kind === 'points') {
+          const arr = dArr || getD(did);
+          const drill = computeDrill(arr, x, y, z);
+          if (drill) drills.set(ptIdx, drill);
+        }
+      }
+      prevStart = dPos; prevLen = tailLen; prevDid = did;
     }
 
     pos = nextLine(u8, end, len);
@@ -577,11 +649,21 @@ export function parseStrBytes(u8, swap = false) {
     const start = groupOffsetsOut[g], end = groupOffsetsOut[g + 1];
     let text = '';
     for (let p = start; p < end; p++) {
-      const d = dMap.get(p);
+      const did = ptDIdx[p];
+      if (!did) continue;
+      const d = getD(did);
       if (d && d[st.centerD - 1]) { text = d[st.centerD - 1]; break; }
     }
     const c = centroidFlat(coordsOut, start, end);
     groupTexts.push({ gIdx: g, text, x: c.x, y: c.y });
+  }
+
+  // ── Компактная карта непустых D-колонок по стрингам (для окна полей) ──
+  const streamDCols = {};
+  for (const [sid, bits] of streamColBits) {
+    const cols = [];
+    for (let k = 0; k < 26; k++) if (bits & (1 << k)) cols.push(k + 1);
+    if (cols.length) streamDCols[sid] = cols;
   }
 
   return {
@@ -596,7 +678,13 @@ export function parseStrBytes(u8, swap = false) {
     groupOffsets: groupOffsetsOut,
     groupBboxes,
     groupTexts,
-    dMap,
+    // Плоский словарь D-полей (flatVersion: 2).
+    flatVersion: 2,
+    ptDIdx: ptDIdx.slice(0, ptCount),
+    dBlob: dBlob.slice(0, dBlobLen),
+    dBlobOffsets: dBlobOffsets.slice(0, dCount + 1),
+    dCount,
+    streamDCols,
     drills,
     header,
     bbox,
@@ -614,6 +702,30 @@ export function parseStr(text, swap = false) {
 }
 
 /**
+ * Возвращает D-поля точки плоского .str-слоя (flatVersion: 2).
+ * Декодирует набор из dBlob по ptDIdx и кэширует на слое (_dCache).
+ * @param {object} layer плоский .str-слой
+ * @param {number} idx   индекс точки в layer.coords
+ * @returns {string[]} массив D1..D26 (или общий EMPTY_D)
+ */
+export function getPointD(layer, idx) {
+  if (!layer || !layer.ptDIdx) return EMPTY_D;
+  const did = layer.ptDIdx[idx];
+  if (!did) return EMPTY_D;
+  let cache = layer._dCache;
+  if (!cache) { cache = new Map(); layer._dCache = cache; }
+  let arr = cache.get(did);
+  if (arr) return arr;
+  const start = layer.dBlobOffsets[did - 1];
+  const end = layer.dBlobOffsets[did];
+  arr = dDecoder.decode(layer.dBlob.subarray(start, end)).split('\x1f');
+  // Не копим память: при переполнении кэш очищается.
+  if (cache.size > 4096) cache.clear();
+  cache.set(did, arr);
+  return arr;
+}
+
+/**
  * Собирает объект точки по индексу для одиночного клика/подсветки/UI.
  * @param {object} layer плоский .str-слой
  * @param {number} idx   индекс точки в layer.coords
@@ -621,7 +733,7 @@ export function parseStr(text, swap = false) {
 export function getStrPoint(layer, idx) {
   const c = layer.coords;
   const id = layer.ptIds[idx];
-  const d = (layer.dMap && layer.dMap.get(idx)) || EMPTY_D;
+  const d = getPointD(layer, idx);
   const drill = layer.drills && layer.drills.get(idx);
   return {
     id,

@@ -5,7 +5,7 @@ import {
   hasSurveyRecords,
 } from '../surveyStore.js';
 import { downloadStrFile } from '../strWriter.js';
-import { getStrPoint } from '../parsers/strParser.js';
+import { getStrPoint, getPointD } from '../parsers/strParser.js';
 
 /** Автозапятая для глубины. 0 → завал, 1 → не отбур, 2..9 → X.0, 10..19 → XX.0, 20+ → делим. */
 function autoDepth(raw) {
@@ -293,7 +293,7 @@ export function createSurveyModal({ state, onChanged, renderPlanSheet, sectionMo
     if (currentLayer.flat) {
       for (const pi of currentLayer.drills.keys()) {
         if (currentLayer.ptIds[pi] === sid) {
-          return (currentLayer.dMap.get(pi)?.[1]) || '';
+          return (getPointD(currentLayer, pi)[1]) || '';
         }
       }
       return '';

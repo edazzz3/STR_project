@@ -41,7 +41,7 @@ export function createFieldsModal({ onApply }) {
     let hasZ = false;
     for (const L of state.layers) {
       if (!L.visible || (L.kind !== 'str' && L.kind !== 'txt')) continue;
-      // Плоский .str: Z по coords, D-поля по разреженной dMap.
+      // Плоский .str: Z по coords, D-поля — из компактной карты streamDCols.
       if (L.flat) {
         if (!hasZ) {
           for (let g = 0; g < L.groupCount; g++) {
@@ -54,12 +54,11 @@ export function createFieldsModal({ onApply }) {
             if (hasZ) break;
           }
         }
-        for (const [pi, d] of L.dMap) {
-          if (!ids.has(L.ptIds[pi])) continue;
-          for (let k = 0; k < d.length; k++) {
-            const v = d[k];
-            if (v != null && v !== '') dNums.add(k + 1);
-          }
+        const cols = L.streamDCols || {};
+        for (const id of ids) {
+          const arr = cols[id];
+          if (!arr) continue;
+          for (const n of arr) dNums.add(n);
         }
         continue;
       }
