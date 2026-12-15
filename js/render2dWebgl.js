@@ -1,4 +1,4 @@
-import { buildGroupDrillFlags } from '../parsers/strParser.js';
+import { buildGroupDrillFlags } from './parsers/strParser.js';
 
 // WebGL1-рендер векторного слоя 2D-карты: линии .str/.txt, стволы скважин и точки.
 // Рисует на отдельном канвасе ПОД основным 2D-канвасом. Canvas 2D остаётся для
