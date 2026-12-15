@@ -1,7 +1,6 @@
 // Автосохранение сессии в IndexedDB: тяжёлые данные слоёв + лёгкое состояние UI.
 // Позволяет восстановить загруженные файлы после выгрузки вкладки (HCE600).
 // Без внешних библиотек; при недоступности/переполнении IDB — мягкий console.warn.
-import { setPerfIdb } from './perfDiag.js';
 
 const DB_NAME = 'str_viewer_session';
 const DB_VERSION = 1;
@@ -154,9 +153,6 @@ async function saveSession(state) {
     })),
   };
 
-  // Замер IDB: от начала сериализации (serializeLayerData / toBlob) до tx.oncomplete.
-  const tIdb0 = performance.now();
-
   // Только новые/изменённые слои. PDF-сериализация (toBlob) — вне транзакции.
   const toPut = [];
   for (const L of layers) {
@@ -200,9 +196,6 @@ async function saveSession(state) {
     console.warn('Не удалось сохранить сессию:', err);
     return;
   }
-
-  // Транзакция завершена — фиксируем время записи в диагностической панели.
-  setPerfIdb(performance.now() - tIdb0, toPut.length);
 
   for (const { rec, sig } of toPut) savedSignatures.set(rec.id, sig);
   for (const id of [...savedSignatures.keys()]) {

@@ -317,9 +317,6 @@ export function createRender2dWebgl(canvas, opts = {}) {
     pointColBuf = upload(pointColBuf, new Uint8Array(pointCol));
     pointSizeBuf = upload(pointSizeBuf, new Float32Array(pointSize));
     pointCount = pointPos.length / 2;
-
-    // Число вершин — для диагностической панели (perfDiag).
-    return { lineVerts: lineCount, pointVerts: pointCount };
   }
 
   /** Рисует кадр: очистка фона + линии + точки. */

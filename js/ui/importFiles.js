@@ -3,7 +3,6 @@ import { parseStr } from '../parsers/strParser.js';
 import { parseTxt } from '../parsers/txtParser.js';
 import { parseDtm } from '../parsers/dtmParser.js';
 import { loadPdf } from '../parsers/pdfOverlay.js';
-import { setPerfLoad } from '../perfDiag.js';
 
 const MAX_LAYERS = 10;
 let uid = 0;
@@ -137,7 +136,6 @@ function createWorker() {
     const p = pending.get(data.id);
     if (!p) return;
     pending.delete(data.id);
-    // Резолвим весь ответ (result + timing), чтобы замерить этапы импорта.
     if (data.ok) p.resolve(data);
     else p.reject(new Error(data.error || 'Ошибка парсинга'));
   };
@@ -178,16 +176,13 @@ function decodeBufferToText(buf) {
  * Парсит .str/.dtm в воркере. При недоступности воркера (или ошибке его
  * инициализации/загрузки) мягко разбирает файл на основном потоке.
  * Ошибки самого парсера пробрасываются наверх без фолбэка.
- * Возвращает { result, mode, parseMs, liteMs, ipcMs } для диагностики.
+ * Возвращает результат парсера.
  */
 async function parseBufferOffThread(kind, file, buffer, { swap = false, liteMode = false } = {}) {
   const slot = acquireWorker();
   if (slot) {
     try {
       const id = ++workerSeq;
-      // tDispatch — непосредственно перед postMessage: ipcMs учитывает только
-      // накладные расходы пересылки, а не ожидание в очереди пула.
-      const tDispatch = performance.now();
       const data = await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         try {
@@ -197,14 +192,8 @@ async function parseBufferOffThread(kind, file, buffer, { swap = false, liteMode
           reject(new WorkerFallbackError('postMessage failed'));
         }
       });
-      const ipcTotal = performance.now() - tDispatch;
-      const timing = data.timing || { tDecode: 0, tParse: 0, tLite: 0 };
-      const parseMs = (timing.tDecode || 0) + (timing.tParse || 0);
-      const liteMs = timing.tLite || 0;
-      // Накладные расходы Structured Clone: ожидание минус полезная работа воркера.
-      const ipcMs = Math.max(0, ipcTotal - parseMs - liteMs);
       releaseWorker(slot);
-      return { result: data.result, mode: 'worker', parseMs, liteMs, ipcMs };
+      return data.result;
     } catch (err) {
       releaseWorker(slot);
       // Ошибка самого парсера — пробрасываем наверх.
@@ -216,10 +205,7 @@ async function parseBufferOffThread(kind, file, buffer, { swap = false, liteMode
   let buf = buffer;
   if (!buf || buf.byteLength === 0) buf = await file.arrayBuffer();
   const text = decodeBufferToText(buf);
-  const tParse0 = performance.now();
-  const result = kind === 'str' ? parseStr(text, !!swap) : parseDtm(text, !!swap);
-  const parseMs = performance.now() - tParse0;
-  return { result, mode: 'main', parseMs, liteMs: 0, ipcMs: 0 };
+  return kind === 'str' ? parseStr(text, !!swap) : parseDtm(text, !!swap);
 }
 
 /**
@@ -269,11 +255,6 @@ export function createImportHandler({
   reset3dPivot,
 }) {
   async function handleFiles(fileList, opts = {}) {
-    // Замеры этапов импорта для диагностической панели (perfDiag).
-    const tStart = performance.now();
-    const perf = { readMs: 0, parseMs: 0, liteMs: 0, ipcMs: 0, matMs: 0 };
-    let sawWorker = false;
-    let measured = false;
     const files = [...fileList];
     if (!files.length) return;
     const swap = !!opts.swap;
@@ -298,20 +279,12 @@ export function createImportHandler({
       setInfo('Загрузка ' + task.file.name + '…');
       try {
         // arrayBuffer() — внутри слота пула: в ОЗУ не больше 2 сырых буферов.
-        const tRead0 = performance.now();
         const buffer = await task.file.arrayBuffer();
-        const readMs = performance.now() - tRead0;
-        const parsed = await parseBufferOffThread(task.kind, task.file, buffer, {
+        const result = await parseBufferOffThread(task.kind, task.file, buffer, {
           swap: false,
           liteMode: document.body.classList.contains('lite-mode'),
         });
-        measured = true;
-        perf.readMs += readMs;
-        perf.parseMs += parsed.parseMs;
-        perf.liteMs += parsed.liteMs;
-        perf.ipcMs += parsed.ipcMs;
-        if (parsed.mode === 'worker') sawWorker = true;
-        return { task, result: parsed.result };
+        return { task, result };
       } catch (err) {
         return { task, error: err };
       }
@@ -378,11 +351,7 @@ export function createImportHandler({
       const target = state.layers.find(
         L => L.kind === 'str' && baseName(L.name) === baseName(layer.waitingFor)
       );
-      if (target) {
-        const tMat0 = performance.now();
-        materializeDtm(layer, target);
-        perf.matMs += performance.now() - tMat0;
-      }
+      if (target) materializeDtm(layer, target);
       state.layers.push(layer);
     }
 
@@ -454,21 +423,6 @@ export function createImportHandler({
     layersPanel.render();
     setInfo(lastErr || summary(state));
     redraw(true);
-
-    // totalMs — от начала handleFiles до завершения redraw(true) + один кадр rAF.
-    if (measured) {
-      requestAnimationFrame(() => {
-        setPerfLoad({
-          mode: sawWorker ? 'worker' : 'main',
-          totalMs: performance.now() - tStart,
-          readMs: perf.readMs,
-          parseMs: perf.parseMs,
-          liteMs: perf.liteMs,
-          ipcMs: perf.ipcMs,
-          matMs: perf.matMs,
-        });
-      });
-    }
   }
 
   return handleFiles;

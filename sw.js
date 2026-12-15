@@ -1,6 +1,6 @@
 // Оффлайн-кеширование: app shell — поштучно (один 404 не ломает весь install).
 // Библиотеки three.js и pdf.js лежат локально в vendor/ и тоже кэшируются.
-const CACHE = 'str-viewer-v37';
+const CACHE = 'str-viewer-v38';
 const SHELL = [
   './', './index.html', './manifest.json', './css/style.css',
   './js/app.js', './js/state.js',
@@ -15,7 +15,6 @@ const SHELL = [
   './js/renderers/render2d.js', './js/renderers/render3d.js', './js/renderers/pivot.js',
   './js/renderers/input.js',
   './js/render2dWebgl.js', './js/ui/planExport.js',
-  './js/perfDiag.js',
   // Локальные библиотеки (vendor/)
   './vendor/pdf/pdf.min.js', './vendor/pdf/pdf.worker.min.js',
   './vendor/three/three.module.js',

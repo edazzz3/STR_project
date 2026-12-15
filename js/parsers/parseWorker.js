@@ -16,17 +16,10 @@ self.onmessage = ({ data }) => {
   const { id, kind, buffer, swap, liteMode } = data || {};
   try {
     if (kind === 'str') {
-      // .str парсим прямо по байтам — без декодирования в строку (tDecode = 0).
-      const tParse0 = performance.now();
+      // .str парсим прямо по байтам — без декодирования в строку.
       const result = parseStrBytes(new Uint8Array(buffer), !!swap);
-      const tParse = performance.now() - tParse0;
       // Упрощённую геометрию для lite-режима тоже считаем в фоне.
-      let tLite = 0;
-      if (liteMode) {
-        const tLite0 = performance.now();
-        ensureLiteGeometry(result);
-        tLite = performance.now() - tLite0;
-      }
+      if (liteMode) ensureLiteGeometry(result);
       // Передаём все ArrayBuffer результата без копирования (Transferable).
       const transfer = [
         result.coords.buffer, result.ptIds.buffer, result.records.buffer,
@@ -36,21 +29,18 @@ self.onmessage = ({ data }) => {
       ];
       if (result.liteIndices) transfer.push(result.liteIndices.buffer);
       if (result.liteOffsets) transfer.push(result.liteOffsets.buffer);
-      self.postMessage({ id, ok: true, result, timing: { tDecode: 0, tParse, tLite } }, transfer);
+      self.postMessage({ id, ok: true, result }, transfer);
       return;
     }
 
     if (kind === 'dtm') {
-      // .dtm парсим прямо по байтам — без декодирования в строку (tDecode = 0).
-      const tParse0 = performance.now();
+      // .dtm парсим прямо по байтам — без декодирования в строку.
       const result = parseDtmBytes(new Uint8Array(buffer), !!swap);
-      const tParse = performance.now() - tParse0;
-      const timing = { tDecode: 0, tParse, tLite: 0 };
       // rawIndices передаём без копирования (Transferable).
       if (result.rawIndices && result.rawIndices.buffer) {
-        self.postMessage({ id, ok: true, result, timing }, [result.rawIndices.buffer]);
+        self.postMessage({ id, ok: true, result }, [result.rawIndices.buffer]);
       } else {
-        self.postMessage({ id, ok: true, result, timing });
+        self.postMessage({ id, ok: true, result });
       }
       return;
     }
